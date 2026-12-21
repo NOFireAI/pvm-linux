@@ -1,0 +1,44 @@
+From 3cda2769a1c991241284a5fb1a21f8b8b86c8b1f Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Tue, 9 Jan 2024 19:44:41 +0800
+Subject: [PATCH 034/116] KVM: x86: Set 'vcpu->arch.exception.injected' as true
+ before vendor callback
+
+For PVM, the exception is injected and delivered directly in the
+callback before VM enter, so it will clear
+'vcpu->arch.exception.injected'.  Therefore, if
+'vcpu->arch.exception.injected' is set to true after the vendor
+callback, it may inject the same exception repeatedly in PVM. To address
+this, move the setting of 'vcpu->arch.exception.injected' to true before
+the vendor callback in kvm_inject_exception(). This adjustment has no
+influence on VMX/SVM, as they don't change it in their callbacks.
+
+No functional change.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit d99ac02ef01f4b41c26f334006cb42d1e65f1c4b)
+---
+ arch/x86/kvm/x86.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 0e4f636acb2f..a16f0d74f16c 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -10220,6 +10220,7 @@ static void kvm_inject_exception(struct kvm_vcpu *vcpu)
+ 				vcpu->arch.exception.error_code,
+ 				vcpu->arch.exception.injected);
+ 
++	vcpu->arch.exception.injected = true;
+ 	kvm_x86_call(inject_exception)(vcpu);
+ }
+ 
+@@ -10371,7 +10372,6 @@ static int kvm_check_and_inject_events(struct kvm_vcpu *vcpu,
+ 		kvm_inject_exception(vcpu);
+ 
+ 		vcpu->arch.exception.pending = false;
+-		vcpu->arch.exception.injected = true;
+ 
+ 		can_inject = false;
+ 	}

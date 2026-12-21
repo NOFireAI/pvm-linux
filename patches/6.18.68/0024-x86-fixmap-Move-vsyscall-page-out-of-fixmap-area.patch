@@ -1,0 +1,152 @@
+From 2fe111d77828ff4b26bcef446a0612ef87ec9871 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Fri, 6 Aug 2021 16:34:38 +0800
+Subject: [PATCH 024/116] x86/fixmap: Move vsyscall page out of fixmap area
+
+After mapping vsyscall page individually, the vsyscall page could be
+moved out of fixmap area.
+
+Suggested-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit e24703e30045e0d127614bd1c8834dc28eee26e2)
+---
+ arch/x86/entry/vsyscall/vsyscall_64.c |  4 ----
+ arch/x86/include/asm/fixmap.h         | 17 +++++------------
+ arch/x86/kernel/head_64.S             |  6 +++---
+ arch/x86/mm/fault.c                   |  1 -
+ arch/x86/mm/init_64.c                 |  2 +-
+ arch/x86/net/bpf_jit_comp.c           |  1 +
+ 6 files changed, 10 insertions(+), 21 deletions(-)
+
+diff --git a/arch/x86/entry/vsyscall/vsyscall_64.c b/arch/x86/entry/vsyscall/vsyscall_64.c
+index 3e489861e314..016601dbb9b2 100644
+--- a/arch/x86/entry/vsyscall/vsyscall_64.c
++++ b/arch/x86/entry/vsyscall/vsyscall_64.c
+@@ -35,7 +35,6 @@
+ 
+ #include <asm/vsyscall.h>
+ #include <asm/unistd.h>
+-#include <asm/fixmap.h>
+ #include <asm/traps.h>
+ #include <asm/paravirt.h>
+ 
+@@ -376,7 +375,4 @@ void __init map_vsyscall(void)
+ 
+ 	if (vsyscall_mode == XONLY)
+ 		vm_flags_init(&gate_vma, VM_EXEC);
+-
+-	BUILD_BUG_ON((unsigned long)__fix_to_virt(VSYSCALL_PAGE) !=
+-		     (unsigned long)VSYSCALL_ADDR);
+ }
+diff --git a/arch/x86/include/asm/fixmap.h b/arch/x86/include/asm/fixmap.h
+index 4519c9f35ba0..1c3edeaed655 100644
+--- a/arch/x86/include/asm/fixmap.h
++++ b/arch/x86/include/asm/fixmap.h
+@@ -23,13 +23,13 @@
+  * covered fully.
+  */
+ #ifndef CONFIG_DEBUG_KMAP_LOCAL_FORCE_MAP
+-# define FIXMAP_PMD_NUM	2
++# define FIXMAP_PMD_NUM	1
+ #else
+ # define KM_PMDS	(KM_MAX_IDX * ((CONFIG_NR_CPUS + 511) / 512))
+-# define FIXMAP_PMD_NUM (KM_PMDS + 2)
++# define FIXMAP_PMD_NUM (KM_PMDS + 1)
+ #endif
+-/* fixmap starts downwards from the 507th entry in level2_fixmap_pgt */
+-#define FIXMAP_PMD_TOP	507
++/* fixmap starts downwards from the 506th entry in level2_fixmap_pgt */
++#define FIXMAP_PMD_TOP	506
+ 
+ #ifndef __ASSEMBLER__
+ #include <linux/kernel.h>
+@@ -38,8 +38,6 @@
+ #include <asm/pgtable_types.h>
+ #ifdef CONFIG_X86_32
+ #include <linux/threads.h>
+-#else
+-#include <uapi/asm/vsyscall.h>
+ #endif
+ 
+ /*
+@@ -55,8 +53,7 @@
+ extern unsigned long __FIXADDR_TOP;
+ #define FIXADDR_TOP	((unsigned long)__FIXADDR_TOP)
+ #else
+-#define FIXADDR_TOP	(round_up(VSYSCALL_ADDR + PAGE_SIZE, 1<<PMD_SHIFT) - \
+-			 PAGE_SIZE)
++#define FIXADDR_TOP	(0xffffffffff600000UL - PAGE_SIZE)
+ #endif
+ 
+ /*
+@@ -81,10 +78,6 @@ extern unsigned long __FIXADDR_TOP;
+ enum fixed_addresses {
+ #ifdef CONFIG_X86_32
+ 	FIX_HOLE,
+-#else
+-#ifdef CONFIG_X86_VSYSCALL_EMULATION
+-	VSYSCALL_PAGE = (FIXADDR_TOP - VSYSCALL_ADDR) >> PAGE_SHIFT,
+-#endif
+ #endif
+ 	FIX_DBGP_BASE,
+ 	FIX_EARLYCON_MEM_BASE,
+diff --git a/arch/x86/kernel/head_64.S b/arch/x86/kernel/head_64.S
+index 8b4a0609ff7f..bb0588d7bd8e 100644
+--- a/arch/x86/kernel/head_64.S
++++ b/arch/x86/kernel/head_64.S
+@@ -691,15 +691,15 @@ SYM_DATA_END(level2_kernel_pgt)
+ SYM_PIC_ALIAS(level2_kernel_pgt)
+ 
+ SYM_DATA_START_PAGE_ALIGNED(level2_fixmap_pgt)
+-	.fill	(512 - 4 - FIXMAP_PMD_NUM),8,0
++	.fill	(512 - 5 - FIXMAP_PMD_NUM),8,0
+ 	pgtno = 0
+ 	.rept (FIXMAP_PMD_NUM)
+ 	.quad level1_fixmap_pgt + (pgtno << PAGE_SHIFT) - __START_KERNEL_map \
+ 		+ _PAGE_TABLE_NOENC;
+ 	pgtno = pgtno + 1
+ 	.endr
+-	/* 6 MB reserved space + a 2MB hole */
+-	.fill	4,8,0
++	/* 2MB (with 4KB vsyscall page inside) + 6 MB reserved space + a 2MB hole */
++	.fill	5,8,0
+ SYM_DATA_END(level2_fixmap_pgt)
+ SYM_PIC_ALIAS(level2_fixmap_pgt)
+ 
+diff --git a/arch/x86/mm/fault.c b/arch/x86/mm/fault.c
+index b33a52a3c515..dd9c04d5505c 100644
+--- a/arch/x86/mm/fault.c
++++ b/arch/x86/mm/fault.c
+@@ -22,7 +22,6 @@
+ 
+ #include <asm/cpufeature.h>		/* boot_cpu_has, ...		*/
+ #include <asm/traps.h>			/* dotraplinkage, ...		*/
+-#include <asm/fixmap.h>			/* VSYSCALL_ADDR		*/
+ #include <asm/vsyscall.h>		/* emulate_vsyscall		*/
+ #include <asm/vm86.h>			/* struct vm86			*/
+ #include <asm/mmu_context.h>		/* vma_pkey()			*/
+diff --git a/arch/x86/mm/init_64.c b/arch/x86/mm/init_64.c
+index 74eda988e0b0..c50424ace454 100644
+--- a/arch/x86/mm/init_64.c
++++ b/arch/x86/mm/init_64.c
+@@ -40,7 +40,7 @@
+ #include <linux/uaccess.h>
+ #include <asm/pgalloc.h>
+ #include <asm/dma.h>
+-#include <asm/fixmap.h>
++#include <asm/vsyscall.h>
+ #include <asm/e820/api.h>
+ #include <asm/apic.h>
+ #include <asm/tlb.h>
+diff --git a/arch/x86/net/bpf_jit_comp.c b/arch/x86/net/bpf_jit_comp.c
+index eaf24ad53ee1..f9830f23bb5f 100644
+--- a/arch/x86/net/bpf_jit_comp.c
++++ b/arch/x86/net/bpf_jit_comp.c
+@@ -19,6 +19,7 @@
+ #include <asm/text-patching.h>
+ #include <asm/unwind.h>
+ #include <asm/cfi.h>
++#include <asm/vsyscall.h>
+ 
+ static bool all_callee_regs_used[4] = {true, true, true, true};
+ 

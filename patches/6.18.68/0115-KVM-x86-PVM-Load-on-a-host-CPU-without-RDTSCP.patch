@@ -1,0 +1,115 @@
+From 3bbd926d6db180416223b3c452f6b9bea470a699 Mon Sep 17 00:00:00 2001
+From: Anastassios Nanos <ananos@nofire.ai>
+Date: Mon, 21 Dec 2026 20:45:57 +0000
+Subject: [PATCH 115/116] KVM: x86/PVM: Load on a host CPU without RDTSCP
+
+kvm-pvm refuses to load when the host CPU lacks RDTSCP. Some virtual
+CPUs hide it, so a PVM host running on one never gets a /dev/kvm.
+
+The host needs RDTSCP only for MSR_TSC_AUX, which PVM switches as a
+user-return MSR. The rest of PVM does not depend on it.
+
+- Record the slot that kvm_add_user_return_msr() returns for each MSR,
+  instead of assuming slots 0, 1 and 2.
+- Register MSR_TSC_AUX only when the CPU has RDTSCP, and skip it on
+  guest entry and on a guest write to MSR_TSC_AUX.
+- Warn instead of failing the module load.
+
+A guest on such a host faults with SIGILL in the vDSO getcpu, which
+uses RDTSCP since "x86/pvm: Use RDTSCP as default in
+vdso_read_cpunode". Boot those guests with vdso=0.
+
+Signed-off-by: Anastassios Nanos <ananos@nofire.ai>
+---
+ arch/x86/kvm/pvm/pvm.c | 36 +++++++++++++++++++++---------------
+ 1 file changed, 21 insertions(+), 15 deletions(-)
+
+diff --git a/arch/x86/kvm/pvm/pvm.c b/arch/x86/kvm/pvm/pvm.c
+index b6529a86f456..1cb821f2fa84 100644
+--- a/arch/x86/kvm/pvm/pvm.c
++++ b/arch/x86/kvm/pvm/pvm.c
+@@ -462,6 +462,9 @@ static inline void host_gdt_restore_tls(void)
+ 	native_load_tls(&current->thread, smp_processor_id());
+ }
+ 
++/* User-return MSR slots, as kvm_add_user_return_msr() handed them out. */
++static int pvm_uret_lstar = -1, pvm_uret_tsc_aux = -1, pvm_uret_ia32 = -1;
++
+ static void pvm_prepare_switch_to_guest(struct kvm_vcpu *vcpu)
+ {
+ 	struct vcpu_pvm *pvm = to_pvm(vcpu);
+@@ -501,13 +504,14 @@ static void pvm_prepare_switch_to_guest(struct kvm_vcpu *vcpu)
+ 
+ 	set_cpuid_intercept(vcpu);
+ 
+-	kvm_set_user_return_msr(0, (u64)entry_SYSCALL_64_switcher, -1ull);
+-	kvm_set_user_return_msr(1, pvm->msr_tsc_aux, -1ull);
+-	if (ia32_enabled()) {
++	kvm_set_user_return_msr(pvm_uret_lstar, (u64)entry_SYSCALL_64_switcher, -1ull);
++	if (pvm_uret_tsc_aux >= 0)
++		kvm_set_user_return_msr(pvm_uret_tsc_aux, pvm->msr_tsc_aux, -1ull);
++	if (ia32_enabled() && pvm_uret_ia32 >= 0) {
+ 		if (is_intel)
+-			kvm_set_user_return_msr(2, GDT_ENTRY_INVALID_SEG, -1ull);
++			kvm_set_user_return_msr(pvm_uret_ia32, GDT_ENTRY_INVALID_SEG, -1ull);
+ 		else
+-			kvm_set_user_return_msr(2, (u64)entry_SYSCALL32_ignore, -1ull);
++			kvm_set_user_return_msr(pvm_uret_ia32, (u64)entry_SYSCALL32_ignore, -1ull);
+ 	}
+ }
+ 
+@@ -916,9 +920,11 @@ static inline bool is_pvm_feature_control_msr_valid(struct vcpu_pvm *pvm,
+ 	return !(msr_info->data & ~valid_bits);
+ }
+ 
+-static void pvm_update_uret_msr(struct vcpu_pvm *pvm, unsigned int slot,
++static void pvm_update_uret_msr(struct vcpu_pvm *pvm, int slot,
+ 				u64 data, u64 mask)
+ {
++	if (slot < 0)
++		return;
+ 	preempt_disable();
+ 	if (pvm->loaded_cpu_state)
+ 		kvm_set_user_return_msr(slot, data, mask);
+@@ -1058,7 +1064,7 @@ static int pvm_set_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 		break;
+ 	case MSR_TSC_AUX:
+ 		pvm->msr_tsc_aux = data;
+-		pvm_update_uret_msr(pvm, 1, data, -1ull);
++		pvm_update_uret_msr(pvm, pvm_uret_tsc_aux, data, -1ull);
+ 		break;
+ 	case MSR_IA32_DEBUGCTLMSR:
+ 		/* It is ignored now. */
+@@ -2848,13 +2854,15 @@ static void enable_smi_window(struct kvm_vcpu *vcpu)
+  */
+ static __init void pvm_setup_user_return_msrs(void)
+ {
+-	kvm_add_user_return_msr(MSR_LSTAR);
+-	kvm_add_user_return_msr(MSR_TSC_AUX);
++	pvm_uret_lstar = kvm_add_user_return_msr(MSR_LSTAR);
++	/* Without RDTSCP the CPU has no MSR_TSC_AUX to switch. */
++	if (boot_cpu_has(X86_FEATURE_RDTSCP))
++		pvm_uret_tsc_aux = kvm_add_user_return_msr(MSR_TSC_AUX);
+ 	if (ia32_enabled()) {
+ 		if (is_intel)
+-			kvm_add_user_return_msr(MSR_IA32_SYSENTER_CS);
++			pvm_uret_ia32 = kvm_add_user_return_msr(MSR_IA32_SYSENTER_CS);
+ 		else
+-			kvm_add_user_return_msr(MSR_CSTAR);
++			pvm_uret_ia32 = kvm_add_user_return_msr(MSR_CSTAR);
+ 	}
+ }
+ 
+@@ -3230,10 +3238,8 @@ static int __init hardware_cap_check(void)
+ 		pr_warn("FSGSBASE is required per PVM specification.\n");
+ 		return -EOPNOTSUPP;
+ 	}
+-	if (!boot_cpu_has(X86_FEATURE_RDTSCP)) {
+-		pr_warn("RDTSCP is required to support for getcpu in guest vdso.\n");
+-		return -EOPNOTSUPP;
+-	}
++	if (!boot_cpu_has(X86_FEATURE_RDTSCP))
++		pr_warn("No RDTSCP: a guest's vDSO getcpu faults; boot guests with vdso=0.\n");
+ 	if (!boot_cpu_has(X86_FEATURE_CX16)) {
+ 		pr_warn("CMPXCHG16B is required for guest.\n");
+ 		return -EOPNOTSUPP;

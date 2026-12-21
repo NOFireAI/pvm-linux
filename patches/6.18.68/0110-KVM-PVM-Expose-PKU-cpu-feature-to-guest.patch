@@ -1,0 +1,44 @@
+From 2d9535f79d56c610e03432dbd6ffa67b518bd92e Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Thu, 11 Jun 2026 19:23:00 +0800
+Subject: [PATCH 110/116] KVM: PVM: Expose PKU cpu feature to guest
+
+Since the PKU feature is not implemented under shadow paging, PKU is not
+exposed to the guest in KVM. However, this leads to an inconsistency
+between the guest's xcr0 and the host's xcr0 when the host has the PKU
+feature.  Specifically, when in L1 host, modifying xcr0 can cause a trap
+to L0 host, which affects performance. As the PKU feature is currently
+not utilized in the kernel and user-space applications generally do not
+use it. So expose the PKU feature to the guest, allowing the guest's
+xcr0 to remain consistent with the host's xcr0.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit 56dd71cb48aaeb27c5107e3aa524d7663b1c4f3d)
+---
+ arch/x86/kvm/pvm/pvm.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/arch/x86/kvm/pvm/pvm.c b/arch/x86/kvm/pvm/pvm.c
+index c069e5a9a349..4b04c6b3eef3 100644
+--- a/arch/x86/kvm/pvm/pvm.c
++++ b/arch/x86/kvm/pvm/pvm.c
+@@ -2914,6 +2914,19 @@ static __init void pvm_set_cpu_caps(void)
+ 
+ 	/* Don't expose MSR_IA32_DEBUGCTLMSR related features. */
+ 	kvm_cpu_cap_clear(X86_FEATURE_BUS_LOCK_DETECT);
++
++	/*
++	 * PKU is disabled for shadow paging in KVM. However, when XSAVE is
++	 * exposed to the guest, this causes the guest's xcr0 to differ from
++	 * the host's xcr0, leading to xcr0 switching during each VM entry and
++	 * exit. This can result in poor performance when running PVM in L1, as
++	 * writing to xcr0 causes a VM exit to L0. The whole PKU function for
++	 * guest is not implemented for now, since Linux kernel didn't use PKU
++	 * for now, so enable guest PKU to keep guest xcr0 same as host xcr0 as
++	 * a temporary fix.
++	 */
++	if (boot_cpu_has(X86_FEATURE_XSAVE) && boot_cpu_has(X86_FEATURE_PKU))
++		kvm_cpu_cap_set(X86_FEATURE_PKU);
+ }
+ 
+ static __init int hardware_setup(void)

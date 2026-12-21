@@ -1,0 +1,318 @@
+From 09ff01b2b7dda41b9d9dda8dd7f6163606eeb034 Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Mon, 8 Jan 2024 16:23:16 +0800
+Subject: [PATCH 035/116] KVM: x86: Move VMX interrupt/nmi handling into kvm.ko
+
+Similar to VMX, hardware interrupts/NMI during guest running in PVM will
+trigger VM exit and should be handled by host interrupt/NMI handlers.
+Therefore, move VMX interrupt/NMI handling into kvm.ko for common usage.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Co-developed-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+[ananos: v6.18: kept 6.18's semantics in the common helpers: IRQs take FRED whenever CONFIG_X86_FRED is built, so the IRQ trampoline exists only without FRED; the trampolines end in LEAVE; vmx_handle_nmi() (shared with TDX) calls kvm_do_nmi_irqoff(); the exports are EXPORT_SYMBOL_FOR_KVM_INTERNAL]
+[ananos: v6.18: the exported trampolines start with ENDBR]
+(cherry picked from commit 08ce86aa56a2c1218c9e5b360c890cc449dda051)
+---
+ arch/x86/include/asm/idtentry.h | 12 +++----
+ arch/x86/kernel/nmi.c           |  8 ++---
+ arch/x86/kvm/Makefile           |  3 +-
+ arch/x86/kvm/host_entry.S       | 56 +++++++++++++++++++++++++++++++++
+ arch/x86/kvm/vmx/vmenter.S      | 46 ---------------------------
+ arch/x86/kvm/vmx/vmx.c          | 16 ++--------
+ arch/x86/kvm/x86.c              |  5 +++
+ arch/x86/kvm/x86.h              | 25 +++++++++++++++
+ 8 files changed, 100 insertions(+), 71 deletions(-)
+ create mode 100644 arch/x86/kvm/host_entry.S
+
+diff --git a/arch/x86/include/asm/idtentry.h b/arch/x86/include/asm/idtentry.h
+index abd637e54e94..271a7dd02027 100644
+--- a/arch/x86/include/asm/idtentry.h
++++ b/arch/x86/include/asm/idtentry.h
+@@ -634,14 +634,14 @@ DECLARE_IDTENTRY_RAW(X86_TRAP_MC,	xenpv_exc_machine_check);
+ 
+ /* NMI */
+ 
+-#if IS_ENABLED(CONFIG_KVM_INTEL)
++#if IS_ENABLED(CONFIG_KVM)
+ /*
+- * Special entry point for VMX which invokes this on the kernel stack, even for
+- * 64-bit, i.e. without using an IST.  asm_exc_nmi() requires an IST to work
+- * correctly vs. the NMI 'executing' marker.  Used for 32-bit kernels as well
+- * to avoid more ifdeffery.
++ * Special entry point for VMX/PVM which invokes this on the kernel stack, even
++ * for 64-bit, i.e. without using an IST.  asm_exc_nmi() requires an IST to
++ * work correctly vs. the NMI 'executing' marker.  Used for 32-bit kernels as
++ * well to avoid more ifdeffery.
+  */
+-DECLARE_IDTENTRY(X86_TRAP_NMI,		exc_nmi_kvm_vmx);
++DECLARE_IDTENTRY(X86_TRAP_NMI,		exc_nmi_kvm);
+ #endif
+ 
+ DECLARE_IDTENTRY_NMI(X86_TRAP_NMI,	exc_nmi);
+diff --git a/arch/x86/kernel/nmi.c b/arch/x86/kernel/nmi.c
+index eece49c490e0..2c1259b80f62 100644
+--- a/arch/x86/kernel/nmi.c
++++ b/arch/x86/kernel/nmi.c
+@@ -616,13 +616,13 @@ DEFINE_IDTENTRY_RAW(exc_nmi)
+ 		goto nmi_restart;
+ }
+ 
+-#if IS_ENABLED(CONFIG_KVM_INTEL)
+-DEFINE_IDTENTRY_RAW(exc_nmi_kvm_vmx)
++#if IS_ENABLED(CONFIG_KVM)
++DEFINE_IDTENTRY_RAW(exc_nmi_kvm)
+ {
+ 	exc_nmi(regs);
+ }
+-#if IS_MODULE(CONFIG_KVM_INTEL)
+-EXPORT_SYMBOL_GPL(asm_exc_nmi_kvm_vmx);
++#if IS_MODULE(CONFIG_KVM)
++EXPORT_SYMBOL_GPL(asm_exc_nmi_kvm);
+ #endif
+ #endif
+ 
+diff --git a/arch/x86/kvm/Makefile b/arch/x86/kvm/Makefile
+index 1f823bddbf95..3e42daaeaf61 100644
+--- a/arch/x86/kvm/Makefile
++++ b/arch/x86/kvm/Makefile
+@@ -6,7 +6,8 @@ ccflags-$(CONFIG_KVM_WERROR) += -Werror
+ include $(srctree)/virt/kvm/Makefile.kvm
+ 
+ kvm-y			+= x86.o emulate.o irq.o lapic.o cpuid.o pmu.o regs.o \
+-			   mtrr.o debugfs.o mmu/mmu.o mmu/page_track.o mmu/spte.o
++			   mtrr.o debugfs.o mmu/mmu.o mmu/page_track.o mmu/spte.o \
++			   host_entry.o
+ 
+ kvm-$(CONFIG_X86_64) += mmu/tdp_iter.o mmu/tdp_mmu.o
+ kvm-$(CONFIG_KVM_IOAPIC) += i8259.o i8254.o ioapic.o
+diff --git a/arch/x86/kvm/host_entry.S b/arch/x86/kvm/host_entry.S
+new file mode 100644
+index 000000000000..918bf19c60a2
+--- /dev/null
++++ b/arch/x86/kvm/host_entry.S
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/linkage.h>
++#include <asm/asm.h>
++#include <asm/nospec-branch.h>
++#include <asm/ibt.h>
++#include <asm/segment.h>
++
++.macro KVM_DO_EVENT_IRQOFF call_insn call_target
++	/*
++	 * Unconditionally create a stack frame, getting the correct RSP on the
++	 * stack (for x86-64) would take two instructions anyways, and RBP can
++	 * be used to restore RSP to make objtool happy (see below).
++	 */
++	push %_ASM_BP
++	mov %_ASM_SP, %_ASM_BP
++
++#ifdef CONFIG_X86_64
++	/*
++	 * Align RSP to a 16-byte boundary (to emulate CPU behavior) before
++	 * creating the synthetic interrupt stack frame for the IRQ/NMI.
++	 */
++	and  $-16, %rsp
++	push $__KERNEL_DS
++	push %rbp
++#endif
++	pushf
++	push $__KERNEL_CS
++	\call_insn \call_target
++
++	/*
++	 * "Restore" RSP from RBP, even though IRET has already unwound RSP to
++	 * the correct value.  objtool doesn't know the callee will IRET and,
++	 * without the explicit restore, thinks the stack is getting walloped.
++	 * Using an unwind hint is problematic due to x86-64's dynamic alignment.
++	 */
++	leave
++	RET
++.endm
++
++.section .noinstr.text, "ax"
++
++SYM_FUNC_START(kvm_do_host_nmi_irqoff)
++	ENDBR
++	KVM_DO_EVENT_IRQOFF call asm_exc_nmi_kvm
++SYM_FUNC_END(kvm_do_host_nmi_irqoff)
++
++.section .text, "ax"
++
++#ifndef CONFIG_X86_FRED
++
++SYM_FUNC_START(kvm_do_host_interrupt_irqoff)
++	ENDBR
++	KVM_DO_EVENT_IRQOFF CALL_NOSPEC _ASM_ARG1
++SYM_FUNC_END(kvm_do_host_interrupt_irqoff)
++
++#endif
+diff --git a/arch/x86/kvm/vmx/vmenter.S b/arch/x86/kvm/vmx/vmenter.S
+index bc255d709d8a..48071d9278c3 100644
+--- a/arch/x86/kvm/vmx/vmenter.S
++++ b/arch/x86/kvm/vmx/vmenter.S
+@@ -31,38 +31,6 @@
+ #define VCPU_R15	__VCPU_REGS_R15 * WORD_SIZE
+ #endif
+ 
+-.macro VMX_DO_EVENT_IRQOFF call_insn call_target
+-	/*
+-	 * Unconditionally create a stack frame, getting the correct RSP on the
+-	 * stack (for x86-64) would take two instructions anyways, and RBP can
+-	 * be used to restore RSP to make objtool happy (see below).
+-	 */
+-	push %_ASM_BP
+-	mov %_ASM_SP, %_ASM_BP
+-
+-#ifdef CONFIG_X86_64
+-	/*
+-	 * Align RSP to a 16-byte boundary (to emulate CPU behavior) before
+-	 * creating the synthetic interrupt stack frame for the IRQ/NMI.
+-	 */
+-	and  $-16, %rsp
+-	push $__KERNEL_DS
+-	push %rbp
+-#endif
+-	pushf
+-	push $__KERNEL_CS
+-	\call_insn \call_target
+-
+-	/*
+-	 * "Restore" RSP from RBP, even though IRET has already unwound RSP to
+-	 * the correct value.  objtool doesn't know the callee will IRET and,
+-	 * without the explicit restore, thinks the stack is getting walloped.
+-	 * Using an unwind hint is problematic due to x86-64's dynamic alignment.
+-	 */
+-	leave
+-	RET
+-.endm
+-
+ .section .noinstr.text, "ax"
+ 
+ /**
+@@ -303,10 +271,6 @@ SYM_INNER_LABEL_ALIGN(vmx_vmexit, SYM_L_GLOBAL)
+ 
+ SYM_FUNC_END(__vmx_vcpu_run)
+ 
+-SYM_FUNC_START(vmx_do_nmi_irqoff)
+-	VMX_DO_EVENT_IRQOFF call asm_exc_nmi_kvm_vmx
+-SYM_FUNC_END(vmx_do_nmi_irqoff)
+-
+ #ifndef CONFIG_CC_HAS_ASM_GOTO_OUTPUT
+ 
+ /**
+@@ -358,13 +322,3 @@ SYM_FUNC_START(vmread_error_trampoline)
+ 	RET
+ SYM_FUNC_END(vmread_error_trampoline)
+ #endif
+-
+-.section .text, "ax"
+-
+-#ifndef CONFIG_X86_FRED
+-
+-SYM_FUNC_START(vmx_do_interrupt_irqoff)
+-	VMX_DO_EVENT_IRQOFF CALL_NOSPEC _ASM_ARG1
+-SYM_FUNC_END(vmx_do_interrupt_irqoff)
+-
+-#endif
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+index ced20415a14f..cc86aac67ef7 100644
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -6960,8 +6960,6 @@ void vmx_load_eoi_exitmap(struct kvm_vcpu *vcpu, u64 *eoi_exit_bitmap)
+ 	vmcs_write64(EOI_EXIT_BITMAP3, eoi_exit_bitmap[3]);
+ }
+ 
+-void vmx_do_interrupt_irqoff(unsigned long entry);
+-void vmx_do_nmi_irqoff(void);
+ 
+ static void handle_nm_fault_irqoff(struct kvm_vcpu *vcpu)
+ {
+@@ -7010,12 +7008,7 @@ static void handle_external_interrupt_irqoff(struct kvm_vcpu *vcpu,
+ 	 * FRED isn't supported in hardware, in order to avoid the indirect
+ 	 * CALL in the non-FRED path.
+ 	 */
+-	kvm_before_interrupt(vcpu, KVM_HANDLING_IRQ);
+-	if (IS_ENABLED(CONFIG_X86_FRED))
+-		fred_entry_from_kvm(EVENT_TYPE_EXTINT, vector);
+-	else
+-		vmx_do_interrupt_irqoff(gate_offset((gate_desc *)host_idt_base + vector));
+-	kvm_after_interrupt(vcpu);
++	kvm_do_interrupt_irqoff(vcpu, vector, gate_offset((gate_desc *)host_idt_base + vector));
+ 
+ 	vcpu->arch.at_instruction_boundary = true;
+ }
+@@ -7288,12 +7281,7 @@ noinstr void vmx_handle_nmi(struct kvm_vcpu *vcpu)
+ 	    !is_nmi(vmx_get_intr_info(vcpu)))
+ 		return;
+ 
+-	kvm_before_interrupt(vcpu, KVM_HANDLING_NMI);
+-	if (cpu_feature_enabled(X86_FEATURE_FRED))
+-		fred_entry_from_kvm(EVENT_TYPE_NMI, NMI_VECTOR);
+-	else
+-		vmx_do_nmi_irqoff();
+-	kvm_after_interrupt(vcpu);
++	kvm_do_nmi_irqoff(vcpu);
+ }
+ 
+ static noinstr void vmx_vcpu_enter_exit(struct kvm_vcpu *vcpu,
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index a16f0d74f16c..e93f2a563e82 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -13683,6 +13683,11 @@ int kvm_sev_es_string_io(struct kvm_vcpu *vcpu, unsigned int size,
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_sev_es_string_io);
+ 
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_do_host_nmi_irqoff);
++#ifndef CONFIG_X86_FRED
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_do_host_interrupt_irqoff);
++#endif
++
+ EXPORT_TRACEPOINT_SYMBOL_GPL(kvm_entry);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(kvm_exit);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(kvm_mmio);
+diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
+index 87a5e085ef4e..8a7b26ce2917 100644
+--- a/arch/x86/kvm/x86.h
++++ b/arch/x86/kvm/x86.h
+@@ -6,6 +6,7 @@
+ #include <asm/fpu/xstate.h>
+ #include <asm/mce.h>
+ #include <asm/pvclock.h>
++#include <asm/fred.h>
+ #include "kvm_cache_regs.h"
+ #include "kvm_emulate.h"
+ #include "cpuid.h"
+@@ -639,6 +640,30 @@ static inline void kvm_machine_check(void)
+ #endif
+ }
+ 
++void kvm_do_host_nmi_irqoff(void);
++void kvm_do_host_interrupt_irqoff(unsigned long entry);
++
++static __always_inline void kvm_do_nmi_irqoff(struct kvm_vcpu *vcpu)
++{
++	kvm_before_interrupt(vcpu, KVM_HANDLING_NMI);
++	if (cpu_feature_enabled(X86_FEATURE_FRED))
++		fred_entry_from_kvm(EVENT_TYPE_NMI, NMI_VECTOR);
++	else
++		kvm_do_host_nmi_irqoff();
++	kvm_after_interrupt(vcpu);
++}
++
++static inline void kvm_do_interrupt_irqoff(struct kvm_vcpu *vcpu, unsigned int vector,
++					   unsigned long entry)
++{
++	kvm_before_interrupt(vcpu, KVM_HANDLING_IRQ);
++	if (IS_ENABLED(CONFIG_X86_FRED))
++		fred_entry_from_kvm(EVENT_TYPE_EXTINT, vector);
++	else
++		kvm_do_host_interrupt_irqoff(entry);
++	kvm_after_interrupt(vcpu);
++}
++
+ void kvm_load_guest_xsave_state(struct kvm_vcpu *vcpu);
+ void kvm_load_host_xsave_state(struct kvm_vcpu *vcpu);
+ int kvm_spec_ctrl_test_value(u64 value);

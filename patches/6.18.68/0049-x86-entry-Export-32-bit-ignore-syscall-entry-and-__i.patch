@@ -1,0 +1,43 @@
+From d92b873a0d79aa226c9a1674a27e8c1dc62f74b4 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Mon, 8 Jan 2024 20:10:37 +0800
+Subject: [PATCH 049/116] x86/entry: Export 32-bit ignore syscall entry and
+ __ia32_enabled variable
+
+For PVM hypervisor, it ignores 32-bit syscall for guest currenlty.
+Therefore, export 32-bit ignore syscall entry and __ia32_enabled
+variable for PVM module.
+
+Suggested-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+[ananos: v6.18: arch/x86/entry/common.c is gone in 6.18; __ia32_enabled lives in syscall_32.c]
+(cherry picked from commit c77ce17e6353897e349ccc5ed4660161d2ad8ced)
+---
+ arch/x86/entry/entry_64.S   | 1 +
+ arch/x86/entry/syscall_32.c | 1 +
+ 2 files changed, 2 insertions(+)
+
+diff --git a/arch/x86/entry/entry_64.S b/arch/x86/entry/entry_64.S
+index d2123db3cf2d..5721e08e5da3 100644
+--- a/arch/x86/entry/entry_64.S
++++ b/arch/x86/entry/entry_64.S
+@@ -1553,6 +1553,7 @@ SYM_CODE_START(entry_SYSCALL32_ignore)
+ 	CLEAR_CPU_BUFFERS
+ 	sysretl
+ SYM_CODE_END(entry_SYSCALL32_ignore)
++EXPORT_SYMBOL_GPL(entry_SYSCALL32_ignore)
+ 
+ .pushsection .text, "ax"
+ 	__FUNC_ALIGN
+diff --git a/arch/x86/entry/syscall_32.c b/arch/x86/entry/syscall_32.c
+index 2b15ea17bb7c..b8cd164d4e5e 100644
+--- a/arch/x86/entry/syscall_32.c
++++ b/arch/x86/entry/syscall_32.c
+@@ -59,6 +59,7 @@ static __always_inline int syscall_32_enter(struct pt_regs *regs)
+ 
+ #ifdef CONFIG_IA32_EMULATION
+ bool __ia32_enabled __ro_after_init = !IS_ENABLED(CONFIG_IA32_EMULATION_DEFAULT_DISABLED);
++EXPORT_SYMBOL_GPL(__ia32_enabled);
+ 
+ static int __init ia32_emulation_override_cmdline(char *arg)
+ {

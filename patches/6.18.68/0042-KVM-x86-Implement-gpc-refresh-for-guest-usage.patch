@@ -1,0 +1,132 @@
+From 6bb48d9b0f226a946aedb9856d58bb60960a5b7e Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Wed, 10 Jan 2024 19:18:23 +0800
+Subject: [PATCH 042/116] KVM: x86: Implement gpc refresh for guest usage
+
+PVM uses pfncache to share the PVCS structure between the guest and
+host. The flag of pfncache of PVCS is initialized as
+KVM_GUEST_AND_HOST_USE_PFN because the PVCS is used inside the
+vcpu_run() callback, even in the switcher, where the vcpu is in guest
+mode. However, there is no real usage for GUEST_USE_PFN, so the request
+in mmu_notifier only kicks the vcpu out of guest mode and no refresh is
+done before the next vcpu_run(). Therefore, a new request type is
+introduced to request the refresh, and a new callback is used to service
+the request.
+
+Suggested-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+[ananos: v6.18: 6.18 open-codes the memslot zap in kvm_arch_flush_shadow_memslot(); the GPC refresh request goes after it, outside mmu_lock]
+[ananos: v6.18.60: vcpu_enter_guest() keeps 6.18.60's KVM_REQ_VMSA_PAGE_RELOAD
+ check and runs the GPC refresh request after it]
+(cherry picked from commit bf960dc8b363bde77a3fe95c1fe0037e65c98af2)
+---
+ arch/x86/include/asm/kvm-x86-ops.h |  1 +
+ arch/x86/include/asm/kvm_host.h    |  4 ++++
+ arch/x86/kvm/mmu/mmu.c             |  2 ++
+ arch/x86/kvm/x86.c                 |  3 +++
+ include/linux/kvm_host.h           | 10 ++++++++++
+ virt/kvm/pfncache.c                |  2 +-
+ 6 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/arch/x86/include/asm/kvm-x86-ops.h b/arch/x86/include/asm/kvm-x86-ops.h
+index 1e5dde36b91f..0d96cbb5e739 100644
+--- a/arch/x86/include/asm/kvm-x86-ops.h
++++ b/arch/x86/include/asm/kvm-x86-ops.h
+@@ -100,6 +100,7 @@ KVM_X86_OP_OPTIONAL(set_external_spte)
+ KVM_X86_OP_OPTIONAL(free_external_spt)
+ KVM_X86_OP_OPTIONAL(remove_external_spte)
+ KVM_X86_OP_OPTIONAL_RET0(disallowed_va)
++KVM_X86_OP_OPTIONAL(vcpu_gpc_refresh);
+ KVM_X86_OP(has_wbinvd_exit)
+ KVM_X86_OP(get_l2_tsc_offset)
+ KVM_X86_OP(get_l2_tsc_multiplier)
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index b15c42358ed5..dfce7ebdfd14 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1884,6 +1884,8 @@ struct kvm_x86_ops {
+ 
+ 	bool (*disallowed_va)(struct kvm_vcpu *vcpu, u64 la);
+ 
++	void (*vcpu_gpc_refresh)(struct kvm_vcpu *vcpu);
++
+ 	bool (*has_wbinvd_exit)(void);
+ 
+ 	u64 (*get_l2_tsc_offset)(struct kvm_vcpu *vcpu);
+@@ -2074,6 +2076,8 @@ static inline int kvm_arch_flush_remote_tlbs_range(struct kvm *kvm, gfn_t gfn,
+ }
+ #endif /* CONFIG_HYPERV */
+ 
++#define __KVM_HAVE_GUEST_USE_PFN_USAGE
++
+ enum kvm_intr_type {
+ 	/* Values are arbitrary, but must be non-zero. */
+ 	KVM_HANDLING_IRQ = 1,
+diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
+index 6afe4f1881fa..21d53d4ff4ff 100644
+--- a/arch/x86/kvm/mmu/mmu.c
++++ b/arch/x86/kvm/mmu/mmu.c
+@@ -7521,6 +7521,8 @@ void kvm_arch_flush_shadow_memslot(struct kvm *kvm,
+ 
+ 	if (zap_all)
+ 		__kvm_mmu_zap_all_fast_back_half(kvm);
++
++	kvm_make_all_cpus_request(kvm, KVM_REQ_GPC_REFRESH);
+ }
+ 
+ void kvm_mmu_invalidate_mmio_sptes(struct kvm *kvm, u64 gen)
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index bc90a0018525..bfb1596369b0 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -10891,6 +10891,9 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
+ 		}
+ 		if (kvm_check_request(KVM_REQ_VMSA_PAGE_RELOAD, vcpu))
+ 			kvm_x86_call(reload_vmsa)(vcpu);
++
++		if (kvm_check_request(KVM_REQ_GPC_REFRESH, vcpu))
++			kvm_x86_call(vcpu_gpc_refresh)(vcpu);
+ 	}
+ 
+ 	if (kvm_check_request(KVM_REQ_EVENT, vcpu) || req_int_win ||
+diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
+index bc6383d28ab7..addd11cec5a7 100644
+--- a/include/linux/kvm_host.h
++++ b/include/linux/kvm_host.h
+@@ -167,6 +167,7 @@ static inline bool kvm_is_error_gpa(gpa_t gpa)
+ #define KVM_REQ_VM_DEAD			(1 | KVM_REQUEST_WAIT | KVM_REQUEST_NO_WAKEUP)
+ #define KVM_REQ_UNBLOCK			2
+ #define KVM_REQ_DIRTY_RING_SOFT_FULL	3
++#define KVM_REQ_GPC_REFRESH		(5 | KVM_REQUEST_WAIT | KVM_REQUEST_NO_WAKEUP)
+ #define KVM_REQUEST_ARCH_BASE		8
+ 
+ /*
+@@ -1531,6 +1532,15 @@ static inline bool kvm_gpc_is_hva_active(struct gfn_to_pfn_cache *gpc)
+ 	return gpc->active && kvm_is_error_gpa(gpc->gpa);
+ }
+ 
++static inline unsigned int kvm_gpc_refresh_request(void)
++{
++#ifdef __KVM_HAVE_GUEST_USE_PFN_USAGE
++	return KVM_REQ_GPC_REFRESH;
++#else
++	return KVM_REQ_OUTSIDE_GUEST_MODE;
++#endif
++}
++
+ void kvm_sigset_activate(struct kvm_vcpu *vcpu);
+ void kvm_sigset_deactivate(struct kvm_vcpu *vcpu);
+ 
+diff --git a/virt/kvm/pfncache.c b/virt/kvm/pfncache.c
+index 8c2480f240e6..2fe2a30e6a9f 100644
+--- a/virt/kvm/pfncache.c
++++ b/virt/kvm/pfncache.c
+@@ -88,7 +88,7 @@ void gfn_to_pfn_cache_invalidate_start(struct kvm *kvm, unsigned long start,
+ 		 * KVM needs to ensure the vCPU is fully out of guest context
+ 		 * before allowing the invalidation to continue.
+ 		 */
+-		unsigned int req = KVM_REQ_OUTSIDE_GUEST_MODE;
++		unsigned int req = kvm_gpc_refresh_request();
+ 		bool called;
+ 
+ 		/*

@@ -1,0 +1,164 @@
+From cc0586778fd2a698e9b827aa64141b053772ff5d Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Mon, 3 Aug 2026 11:48:04 +0800
+Subject: [PATCH 111/116] KVM: PVM: Use KASAN shadow hole for guest address
+ space
+
+Reserve the PVM guest address window from the fixed x86 KASAN shadow
+hole instead of allocating a vmalloc range at module init time. This
+gives the PVM guest a deterministic address window without relying on
+runtime vmalloc placement, i.e., it can migrate between different hosts
+or restore a snapshot on different hosts. Moreover, this also allows a
+4-level paging guest on a 5-level paging host to migrate to a 4-level
+paging host.
+
+Reject CONFIG_KASAN and active memory KASLR,
+as both can consume or randomize the same virtual address range.
+
+Link: https://github.com/virt-pvm/linux/issues/25
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Assisted-by: Codex:GPT-5.5
+(cherry picked from commit a7dc7566a6d0467944d900e720e35a98ee2a3d98)
+---
+ Documentation/arch/x86/x86_64/mm.rst |  3 ++
+ arch/x86/kvm/pvm/host_mmu.c          | 79 +++++++++++++++-------------
+ 2 files changed, 45 insertions(+), 37 deletions(-)
+
+diff --git a/Documentation/arch/x86/x86_64/mm.rst b/Documentation/arch/x86/x86_64/mm.rst
+index db2af3bc52b1..5ee6f593c432 100644
+--- a/Documentation/arch/x86/x86_64/mm.rst
++++ b/Documentation/arch/x86/x86_64/mm.rst
+@@ -180,5 +180,8 @@ Be very careful vs. KASLR when changing anything here. The KASLR address
+ range must not overlap with anything except the KASAN shadow area, which is
+ correct as KASAN disables KASLR.
+ 
++Note that if the PVM hypervisor is enabled, the KASAN shadow area is used by
++the PVM hypervisor, so be very careful when changing anything here.
++
+ For both 4- and 5-level layouts, the KSTACK_ERASE_POISON value in the last 2MB
+ hole: ffffffffffff4111
+diff --git a/arch/x86/kvm/pvm/host_mmu.c b/arch/x86/kvm/pvm/host_mmu.c
+index 182a6bf1dddd..4aad4ab3f430 100644
+--- a/arch/x86/kvm/pvm/host_mmu.c
++++ b/arch/x86/kvm/pvm/host_mmu.c
+@@ -11,64 +11,72 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+-#include <linux/vmalloc.h>
+-
+ #include <asm/cpufeature.h>
+ #include <asm/vsyscall.h>
+ #include <asm/pgtable.h>
++#include <asm/setup.h>
+ 
+ #include "mmu.h"
+ #include "mmu/spte.h"
+ #include "pvm.h"
+ 
+-#define L4_PT_INDEX(address)	__PT_INDEX(address, 4, 9)
+-#define L5_PT_INDEX(address)	__PT_INDEX(address, 5, 9)
++#define PT_L4_INDEX(address)	__PT_INDEX(address, 4, 9)
++#define PT_L5_INDEX(address)	__PT_INDEX(address, 5, 9)
+ 
+-#define PVM_GUEST_MAPPING_START		(-1UL << 47)
++#define PVM_KASAN_L4_SHADOW_START	_AC(0xffffec0000000000, UL)
++#define PVM_KASAN_L5_SHADOW_START	_AC(0xffdf000000000000, UL)
+ 
+-static struct vm_struct *pvm_va_range;
++#define PVM_GUEST_L4_MAPPING_END	_AC(0xfffffc0000000000, UL)
++#define PVM_GUEST_L4_MAPPING_START	(PVM_GUEST_L4_MAPPING_END - DEFAULT_RANGE_L4_SIZE)
++#define PVM_GUEST_L5_MAPPING_END	_AC(0xffff000000000000, UL)
++#define PVM_GUEST_L5_MAPPING_START	(PVM_GUEST_L5_MAPPING_END - DEFAULT_RANGE_L5_SIZE)
+ 
+ u32 pml4_index_start;
+ u32 pml4_index_end;
+ u32 pml5_index_start;
+ u32 pml5_index_end;
+ 
++/*
++ * kaslr_memory_enabled() is not exported, so check VMEMMAP_START
++ * instead.
++ */
++static bool __init host_kaslr_enabled(void)
++{
++	if (pgtable_l5_enabled())
++		return VMEMMAP_START != __VMEMMAP_BASE_L5;
++
++	return VMEMMAP_START != __VMEMMAP_BASE_L4;
++}
++
+ static int __init guest_address_space_init(void)
+ {
+-	if (IS_ENABLED(CONFIG_KASAN_VMALLOC)) {
+-		pr_warn("CONFIG_KASAN_VMALLOC is not compatible with PVM");
++	if (IS_ENABLED(CONFIG_KASAN)) {
++		pr_warn("CONFIG_KASAN is not compatible with PVM");
++		return -1;
++	}
++	if (host_kaslr_enabled()) {
++		pr_warn("KASLR memory randomization is not compatible with PVM");
+ 		return -1;
+ 	}
+ 
+-	if (pgtable_l5_enabled()) {
+-		if (IS_ENABLED(CONFIG_KASAN)) {
+-			pr_warn("CONFIG_KASAN is not compatible with PVM on 5-level paging mode");
+-			return -1;
+-		}
+-
+-		BUILD_BUG_ON(PVM_GUEST_MAPPING_START != VADDR_END_L5);
++	/*
++	 * Use the fixed x86 KASAN shadow hole as the PVM guest address window.
++	 * KASAN disables KASLR because its shadow mappings rely on PGD
++	 * alignment, and the same property makes the range suitable for PVM.
++	 */
++	BUILD_BUG_ON(PVM_GUEST_L4_MAPPING_START < PVM_KASAN_L4_SHADOW_START);
++	BUILD_BUG_ON(PVM_GUEST_L5_MAPPING_START < PVM_KASAN_L5_SHADOW_START);
++	BUILD_BUG_ON(PVM_GUEST_L4_MAPPING_START < PVM_KASAN_L5_SHADOW_START);
++	BUILD_BUG_ON(PVM_GUEST_L4_MAPPING_END > CPU_ENTRY_AREA_BASE);
++	BUILD_BUG_ON(PVM_GUEST_L5_MAPPING_END > CPU_ENTRY_AREA_BASE);
+ 
+-		pml4_index_start = L4_PT_INDEX(PVM_GUEST_MAPPING_START);
+-		pml4_index_end = L4_PT_INDEX(CPU_ENTRY_AREA_BASE);
++	pml4_index_start = PT_L4_INDEX(PVM_GUEST_L4_MAPPING_START);
++	pml4_index_end = PT_L4_INDEX(PVM_GUEST_L4_MAPPING_END);
+ 
+-		pvm_va_range = get_vm_area_align(DEFAULT_RANGE_L5_SIZE, PT_L5_SIZE,
+-						 VM_ALLOC|VM_NO_GUARD);
+-		if (!pvm_va_range) {
+-			pml5_index_start = 0x1ff;
+-			pml5_index_end = 0x1ff;
+-		} else {
+-			pml5_index_start = L5_PT_INDEX((u64)pvm_va_range->addr);
+-			pml5_index_end = L5_PT_INDEX((u64)pvm_va_range->addr +
+-						     (u64)pvm_va_range->size);
+-		}
++	if (pgtable_l5_enabled()) {
++		pml5_index_start = PT_L5_INDEX(PVM_GUEST_L5_MAPPING_START);
++		pml5_index_end = PT_L5_INDEX(PVM_GUEST_L5_MAPPING_END);
+ 	} else {
+-		pvm_va_range = get_vm_area_align(DEFAULT_RANGE_L4_SIZE, PT_L4_SIZE,
+-						 VM_ALLOC|VM_NO_GUARD);
+-		if (!pvm_va_range)
+-			return -1;
+-
+-		pml4_index_start = L4_PT_INDEX((u64)pvm_va_range->addr);
+-		pml4_index_end = L4_PT_INDEX((u64)pvm_va_range->addr + (u64)pvm_va_range->size);
+ 		pml5_index_start = 0x1ff;
+ 		pml5_index_end = 0x1ff;
+ 	}
+@@ -133,13 +141,10 @@ int __init host_mmu_init(void)
+ 
+ void host_mmu_destroy(void)
+ {
+-	if (pvm_va_range)
+-		free_vm_area(pvm_va_range);
+ 	if (host_mmu_root_pgd)
+ 		free_page((unsigned long)(void *)host_mmu_root_pgd);
+ 	if (host_mmu_la57_top_p4d)
+ 		free_page((unsigned long)(void *)host_mmu_la57_top_p4d);
+-	pvm_va_range = NULL;
+ 	host_mmu_root_pgd = NULL;
+ 	host_mmu_la57_top_p4d = NULL;
+ }

@@ -1,0 +1,27 @@
+From 46f3e517e35b45cf5723ec3fe9b7340b0ae76be4 Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Thu, 25 Jan 2024 20:16:42 +0800
+Subject: [PATCH 043/116] KVM: x86: Add NR_VCPU_SREG in SREG enum
+
+Add NR_VCPU_SREG to describe the size of the SREG enum, this allows for
+the definition of the size of an array.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit fd22e6c705d8f02cda0f1e0aaab0b52669cab510)
+---
+ arch/x86/include/asm/kvm_host.h | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index dfce7ebdfd14..ae382aba1c26 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -214,6 +214,7 @@ enum {
+ 	VCPU_SREG_GS,
+ 	VCPU_SREG_TR,
+ 	VCPU_SREG_LDTR,
++	NR_VCPU_SREG,
+ };
+ 
+ enum exit_fastpath_completion {

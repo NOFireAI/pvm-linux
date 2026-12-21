@@ -1,0 +1,161 @@
+From e3d840d3ddbfa580abf850cb9e4d63e540351373 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Mon, 5 Dec 2022 20:45:35 +0800
+Subject: [PATCH 029/116] x86/boot: Extend relocate range for PIE kernel image
+
+Allow PIE kernel image to be relocated in unused holes in top 512G of
+address space.
+
+Suggested-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit b68b2006e293247871517bb94ffc8a4345403f79)
+---
+ Documentation/arch/x86/x86_64/mm.rst |  4 ++
+ arch/x86/Kconfig                     | 11 ++++++
+ arch/x86/boot/compressed/kaslr.c     | 59 +++++++++++++++++++++++++++-
+ arch/x86/boot/compressed/misc.c      |  2 +
+ arch/x86/boot/compressed/misc.h      |  9 +++++
+ 5 files changed, 84 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/arch/x86/x86_64/mm.rst b/Documentation/arch/x86/x86_64/mm.rst
+index a6cf05d51bd8..db2af3bc52b1 100644
+--- a/Documentation/arch/x86/x86_64/mm.rst
++++ b/Documentation/arch/x86/x86_64/mm.rst
+@@ -172,6 +172,10 @@ Note that if CONFIG_RANDOMIZE_MEMORY is enabled, the direct mapping of all
+ physical memory, vmalloc/ioremap space and virtual memory map are randomized.
+ Their order is preserved but their base will be offset early at boot time.
+ 
++Note that if EXTENDED_RANDOMIZE_BASE is enabled, the kernel image area
++including kernel image, module area and fixmap area is randomized as a whole
++in top 512G of address space.
++
+ Be very careful vs. KASLR when changing anything here. The KASLR address
+ range must not overlap with anything except the KASAN shadow area, which is
+ correct as KASAN disables KASLR.
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 3e34433ce9cd..64d932b98d20 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -2139,6 +2139,17 @@ config RANDOMIZE_BASE
+ 
+ 	  If unsure, say Y.
+ 
++config EXTENDED_RANDOMIZE_BASE
++	bool "Randomize the address of the kernel image (PIE)"
++	default y
++	depends on X86_PIE && RANDOMIZE_BASE
++	help
++	  This packs kernel image, module area and fixmap area as a
++	  whole, and allows it to be randomized in top 512G of virtual
++	  address space when PIE is enabled.
++
++	  If unsure, say Y.
++
+ # Relocation on x86 needs some additional build support
+ config X86_NEED_RELOCS
+ 	def_bool y
+diff --git a/arch/x86/boot/compressed/kaslr.c b/arch/x86/boot/compressed/kaslr.c
+index 3b0948ad449f..0b762e967533 100644
+--- a/arch/x86/boot/compressed/kaslr.c
++++ b/arch/x86/boot/compressed/kaslr.c
+@@ -902,7 +902,64 @@ void choose_random_location(unsigned long input,
+ 
+ 
+ 	/* Pick random virtual address starting from LOAD_PHYSICAL_ADDR. */
+-	if (IS_ENABLED(CONFIG_X86_64))
++	if (IS_ENABLED(CONFIG_X86_64)) {
+ 		random_addr = find_random_virt_addr(LOAD_PHYSICAL_ADDR, output_size);
++		random_addr += pie_randomize();
++	}
+ 	*virt_addr = random_addr;
+ }
++
++#ifdef CONFIG_EXTENDED_RANDOMIZE_BASE
++struct kernel_image_slot {
++	unsigned long start;
++	unsigned long end;
++	unsigned long pud_slots;
++};
++
++/*
++ * Currently, there are two unused hole in top 512G, see
++ * Documentation/x86/x86_64/mm.rst, use the hole as the kernel image base.
++ */
++struct kernel_image_slot available_slots[] = {
++	{
++		.start = 0xffffff8000000000UL,
++		.end = 0xffffffeeffffffffUL,
++	},
++	{
++		.start = 0xffffffff00000000UL,
++		.end = 0xffffffffffffffffUL,
++	},
++};
++
++unsigned long pie_randomize(void)
++{
++	unsigned long total, slot;
++	int i;
++
++	if (cmdline_find_option_bool("nokaslr"))
++		return 0;
++
++	total = 0;
++	for (i = 0; i < ARRAY_SIZE(available_slots); i++) {
++		available_slots[i].pud_slots = (available_slots[i].end -
++						available_slots[i].start + 1UL) /
++						PUD_SIZE - 1UL;
++		total += available_slots[i].pud_slots;
++	}
++
++	slot = kaslr_get_random_long("PIE slot") % total;
++	for (i = 0; i < ARRAY_SIZE(available_slots); i++) {
++		if (slot < available_slots[i].pud_slots)
++			break;
++
++		slot -= available_slots[i].pud_slots;
++	}
++
++	if (i == ARRAY_SIZE(available_slots) || slot >= available_slots[i].pud_slots) {
++		warn("PIE randomize disabled: available slots are bad!");
++		return 0;
++	}
++
++	return (available_slots[i].start + slot * PUD_SIZE) - __START_KERNEL_map;
++}
++#endif
+diff --git a/arch/x86/boot/compressed/misc.c b/arch/x86/boot/compressed/misc.c
+index d1b636668e61..d7bb46e38402 100644
+--- a/arch/x86/boot/compressed/misc.c
++++ b/arch/x86/boot/compressed/misc.c
+@@ -500,8 +500,10 @@ asmlinkage __visible void *extract_kernel(void *rmode, unsigned char *output)
+ #ifdef CONFIG_X86_64
+ 	if (heap > 0x3fffffffffffUL)
+ 		error("Destination address too large");
++#ifndef CONFIG_X86_PIE
+ 	if (virt_addr + needed_size > KERNEL_IMAGE_SIZE)
+ 		error("Destination virtual address is beyond the kernel mapping area");
++#endif
+ #else
+ 	if (heap > ((-__PAGE_OFFSET-(128<<20)-1) & 0x7fffffff))
+ 		error("Destination address too large");
+diff --git a/arch/x86/boot/compressed/misc.h b/arch/x86/boot/compressed/misc.h
+index db1048621ea2..15dc2421fd07 100644
+--- a/arch/x86/boot/compressed/misc.h
++++ b/arch/x86/boot/compressed/misc.h
+@@ -115,6 +115,15 @@ static inline void choose_random_location(unsigned long input,
+ }
+ #endif
+ 
++#ifdef CONFIG_EXTENDED_RANDOMIZE_BASE
++unsigned long pie_randomize(void);
++#else
++static inline unsigned long pie_randomize(void)
++{
++	return 0;
++}
++#endif
++
+ /* cpuflags.c */
+ bool has_cpuflag(int flag);
+ 

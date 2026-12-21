@@ -1,0 +1,32 @@
+From e23087ed648675a06e11d97a0a4d9c9934f2e048 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Wed, 24 Sep 2025 14:29:20 +0800
+Subject: [PATCH 109/116] KVM: PVM: Save guest MSR_IA32_XFD_ERR for #NM VM
+ exits
+
+The Intel AMX feature relies on the Intel XFD feature. Therefore,
+similar to the VMX case, save the guest MSR_IA32_XFD_ERR for #NM VM
+exits before enabling interrupts. This ensures that the dynamic enabling
+of Intel AMX in the guest functions correctly.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit 8e976d0a6d5f40d573791ac3316250f543158f1e)
+---
+ arch/x86/kvm/pvm/pvm.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/x86/kvm/pvm/pvm.c b/arch/x86/kvm/pvm/pvm.c
+index 5c26cbf21f76..c069e5a9a349 100644
+--- a/arch/x86/kvm/pvm/pvm.c
++++ b/arch/x86/kvm/pvm/pvm.c
+@@ -2546,6 +2546,10 @@ static noinstr void pvm_vcpu_run_noinstr(struct kvm_vcpu *vcpu)
+ 		get_debugreg(pvm->exit_dr6, 6);
+ 		set_debugreg(DR6_RESERVED, 6);
+ 		break;
++	case NM_VECTOR:
++		if (vcpu->arch.guest_fpu.fpstate->xfd)
++			rdmsrl(MSR_IA32_XFD_ERR, vcpu->arch.guest_fpu.xfd_err);
++		break;
+ 	default:
+ 		break;
+ 	}

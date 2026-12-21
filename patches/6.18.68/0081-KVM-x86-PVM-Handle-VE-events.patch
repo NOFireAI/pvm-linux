@@ -1,0 +1,104 @@
+From e1edd7eba8a39c3d4302c6cd36ed0bb287b083fd Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Mon, 2 Sep 2024 16:57:29 +0800
+Subject: [PATCH 081/116] KVM: x86/PVM: Handle #VE events
+
+The #VE events that occur during the running of a PVM guest would exit
+to PVM, so PVM needs to handle it. The handling needs to be split into
+two steps. The first step is to obtain the #VE information in
+pvm_vcpu_run_noinstr() after the VM exits, as early as possible before
+any further operations that may trigger a nested #VE. Then, the cached
+information can be used in handling #VE in handle_exit_exception().
+And only EXIT_REASON_CPUID is allowed for now.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit e18cc52043a4cdf94bb02c491793cb78a9404a43)
+---
+ arch/x86/kvm/pvm/pvm.c | 50 ++++++++++++++++++++++++++++++++----------
+ 1 file changed, 38 insertions(+), 12 deletions(-)
+
+diff --git a/arch/x86/kvm/pvm/pvm.c b/arch/x86/kvm/pvm/pvm.c
+index 4e7ace81c670..83a2eee86b71 100644
+--- a/arch/x86/kvm/pvm/pvm.c
++++ b/arch/x86/kvm/pvm/pvm.c
+@@ -1812,6 +1812,19 @@ static int handle_exit_breakpoint(struct kvm_vcpu *vcpu)
+ 	return 1;
+ }
+ 
++static void handle_cpuid(struct kvm_vcpu *vcpu)
++{
++	u32 eax, ebx, ecx, edx;
++
++	eax = kvm_rax_read(vcpu);
++	ecx = kvm_rcx_read(vcpu);
++	kvm_cpuid(vcpu, &eax, &ebx, &ecx, &edx, false);
++	kvm_rax_write(vcpu, eax);
++	kvm_rbx_write(vcpu, ebx);
++	kvm_rcx_write(vcpu, ecx);
++	kvm_rdx_write(vcpu, edx);
++}
++
+ static bool handle_synthetic_instruction_pvm_cpuid(struct kvm_vcpu *vcpu)
+ {
+ 	/* invlpg 0xffffffffff4d5650; cpuid; */
+@@ -1822,19 +1835,10 @@ static bool handle_synthetic_instruction_pvm_cpuid(struct kvm_vcpu *vcpu)
+ 	if (kvm_read_guest_virt(vcpu, kvm_get_linear_rip(vcpu),
+ 				insns, sizeof(insns), &e) == 0 &&
+ 	    memcmp(insns, pvm_synthetic_cpuid_insns, sizeof(insns)) == 0) {
+-		u32 eax, ebx, ecx, edx;
+-
+ 		if (unlikely(pvm_guest_allowed_va(vcpu, PVM_SYNTHETIC_CPUID_ADDRESS)))
+ 			kvm_mmu_invlpg(vcpu, PVM_SYNTHETIC_CPUID_ADDRESS);
+ 
+-		eax = kvm_rax_read(vcpu);
+-		ecx = kvm_rcx_read(vcpu);
+-		kvm_cpuid(vcpu, &eax, &ebx, &ecx, &edx, false);
+-		kvm_rax_write(vcpu, eax);
+-		kvm_rbx_write(vcpu, ebx);
+-		kvm_rcx_write(vcpu, ecx);
+-		kvm_rdx_write(vcpu, edx);
+-
++		handle_cpuid(vcpu);
+ 		kvm_rip_write(vcpu, kvm_rip_read(vcpu) + sizeof(insns));
+ 		return true;
+ 	}
+@@ -1842,6 +1846,28 @@ static bool handle_synthetic_instruction_pvm_cpuid(struct kvm_vcpu *vcpu)
+ 	return false;
+ }
+ 
++/*
++ * Handle the guest initiated #VE.
++ *
++ * Only EXIT_REASON_CPUID is allowed for now, see virt_exception_user()
++ * in arch/x86/coco/tdx/tdx.c.
++ */
++static void handle_exit_virtual_exception(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_pvm *pvm = to_pvm(vcpu);
++
++	switch (pvm->exit_ve.exit_reason) {
++	case EXIT_REASON_CPUID:
++		handle_cpuid(vcpu);
++		kvm_rip_write(vcpu, kvm_rip_read(vcpu) + pvm->exit_ve.instr_len);
++		break;
++	default:
++		pr_warn("Unexpected #VE: %lld\n", pvm->exit_ve.exit_reason);
++		kvm_queue_exception_e(vcpu, GP_VECTOR, 0);
++		break;
++	}
++}
++
+ static int handle_exit_exception(struct kvm_vcpu *vcpu)
+ {
+ 	struct vcpu_pvm *pvm = to_pvm(vcpu);
+@@ -1915,8 +1941,8 @@ static int handle_exit_exception(struct kvm_vcpu *vcpu)
+ 		// NMI is handled by pvm_vcpu_run_noinstr().
+ 		return 1;
+ 	case VE_VECTOR:
+-		// TODO: tdx_handle_virt_exception(regs, &pvm->exit_ve); break;
+-		goto unknown_exit_reason;
++		handle_exit_virtual_exception(vcpu);
++		return 1;
+ 	case X86_TRAP_VC:
+ 		// TODO: handle the second part for #VC.
+ 		goto unknown_exit_reason;

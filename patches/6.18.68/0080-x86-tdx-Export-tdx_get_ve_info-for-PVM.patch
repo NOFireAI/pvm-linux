@@ -1,0 +1,26 @@
+From f2e495707f53a61e3861cc33e9f13dcfc0f7899d Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Mon, 2 Sep 2024 11:03:56 +0800
+Subject: [PATCH 080/116] x86/tdx: Export tdx_get_ve_info() for PVM
+
+When PVM runs in a TDX guest, it needs to handle #VE events that occur
+during the PVM guest running, so export tdx_get_ve_info() for PVM.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit 51a538f179f08395bba1bfea43f2662647970ebd)
+---
+ arch/x86/coco/tdx/tdx.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/x86/coco/tdx/tdx.c b/arch/x86/coco/tdx/tdx.c
+index fcb9ec936d05..724070a055a4 100644
+--- a/arch/x86/coco/tdx/tdx.c
++++ b/arch/x86/coco/tdx/tdx.c
+@@ -805,6 +805,7 @@ void tdx_get_ve_info(struct ve_info *ve)
+ 	ve->instr_len   = lower_32_bits(args.r10);
+ 	ve->instr_info  = upper_32_bits(args.r10);
+ }
++EXPORT_SYMBOL_GPL(tdx_get_ve_info);
+ 
+ /*
+  * Handle the user initiated #VE.

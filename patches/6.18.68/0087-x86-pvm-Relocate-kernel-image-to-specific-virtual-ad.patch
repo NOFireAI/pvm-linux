@@ -1,0 +1,143 @@
+From 84c5c2671d8a5c44d2152972a0b951d0534464d0 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Tue, 5 Aug 2025 14:36:14 +0800
+Subject: [PATCH 087/116] x86/pvm: Relocate kernel image to specific virtual
+ address range
+
+For a PVM guest, it is only allowed to run in the specific virtual
+address range provided by the hypervisor. Therefore, the PVM guest needs
+to be a PIE kernel and perform relocation during the booting process.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+[ananos: v6.18: pvm_relocate_kernel() runs before relocation: moved to arch/x86/boot/startup/map_kernel.c, called as __pi_pvm_relocate_kernel, pvm_range_{start,end} get SYM_PIC_ALIAS(), and pvm_detect() compares the KVM signature by word since the startup code cannot call memcmp()]
+(cherry picked from commit 076771871546dbbf821a733da49ebfa1c5f6e39d)
+---
+ arch/x86/Kconfig                   |  2 +-
+ arch/x86/boot/startup/map_kernel.c | 32 ++++++++++++++++++++++++++++++
+ arch/x86/include/asm/pvm_para.h    |  8 +++++++-
+ arch/x86/kernel/head_64.S          |  5 +++++
+ arch/x86/kernel/pvm.c              |  7 ++++++-
+ 5 files changed, 51 insertions(+), 3 deletions(-)
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 2daf599645e4..d88cfa4b3823 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -863,7 +863,7 @@ config KVM_GUEST
+ 
+ config PVM_GUEST
+ 	bool "PVM Guest support"
+-	depends on X86_64 && KVM_GUEST
++	depends on X86_64 && KVM_GUEST && X86_PIE
+ 	default n
+ 	help
+ 	  This option enables the kernel to run as a PVM guest under the PVM
+diff --git a/arch/x86/boot/startup/map_kernel.c b/arch/x86/boot/startup/map_kernel.c
+index 3c8b99829042..468a6e62c363 100644
+--- a/arch/x86/boot/startup/map_kernel.c
++++ b/arch/x86/boot/startup/map_kernel.c
+@@ -12,6 +12,8 @@
+ #include <asm/sev.h>
+ #include <linux/elf.h>
+ 
++#include <asm/pvm_para.h>
++
+ extern pmd_t early_dynamic_pgts[EARLY_DYNAMIC_PAGE_TABLES][PTRS_PER_PMD];
+ extern unsigned int next_early_pgt;
+ 
+@@ -287,3 +289,33 @@ void __init startup_64_apply_relocations(struct boot_params *bp)
+ 	}
+ }
+ #endif
++
++#ifdef CONFIG_PVM_GUEST
++extern unsigned long pvm_range_start;
++extern unsigned long pvm_range_end;
++
++static void __init detect_pvm_range(void)
++{
++	unsigned long msr_val;
++	unsigned long pml4_index_start, pml4_index_end;
++
++	msr_val = __rdmsr(MSR_PVM_LINEAR_ADDRESS_RANGE);
++	pml4_index_start = msr_val & 0x1ff;
++	pml4_index_end = (msr_val >> 16) & 0x1ff;
++	pvm_range_start = (0x1fffe00 | pml4_index_start) * P4D_SIZE;
++	pvm_range_end = (0x1fffe00 | pml4_index_end) * P4D_SIZE;
++}
++
++/*
++ * Runs before the kernel is relocated: shift the PIE kernel into the top of
++ * the virtual address range the PVM hypervisor provides.
++ */
++void __init pvm_relocate_kernel(struct boot_params *bp)
++{
++	if (!pvm_detect())
++		return;
++
++	detect_pvm_range();
++	bp->kaslr_va_shift = pvm_range_end - (2UL << 30) - __START_KERNEL_map;
++}
++#endif
+diff --git a/arch/x86/include/asm/pvm_para.h b/arch/x86/include/asm/pvm_para.h
+index f2ccb49e2011..4e6ad4146263 100644
+--- a/arch/x86/include/asm/pvm_para.h
++++ b/arch/x86/include/asm/pvm_para.h
+@@ -9,6 +9,7 @@
+ #include <asm/irqflags.h>
+ #include <uapi/asm/kvm_para.h>
+ 
++void pvm_relocate_kernel(struct boot_params *bp);
+ void __init pvm_early_setup(void);
+ 
+ static inline void pvm_cpuid(unsigned int *eax, unsigned int *ebx,
+@@ -48,7 +49,12 @@ static inline bool pvm_detect(void)
+ 	/* check the KVM_SIGNATURE leaf */
+ 	eax = KVM_CPUID_SIGNATURE;
+ 	pvm_cpuid(&eax, &signature[0], &signature[1], &signature[2]);
+-	if (memcmp(KVM_SIGNATURE, signature, 12))
++	/*
++	 * KVM_SIGNATURE ("KVMKVMKVM\0\0\0"), compared by word: this also runs
++	 * in the startup code, which cannot call memcmp().
++	 */
++	if (signature[0] != 0x4b4d564b || signature[1] != 0x564b4d56 ||
++	    signature[2] != 0x0000004d)
+ 		return false;
+ 
+ 	/*
+diff --git a/arch/x86/kernel/head_64.S b/arch/x86/kernel/head_64.S
+index 52b1e3c2088f..f2ae3bb40adb 100644
+--- a/arch/x86/kernel/head_64.S
++++ b/arch/x86/kernel/head_64.S
+@@ -71,6 +71,11 @@ SYM_CODE_START_NOALIGN(startup_64)
+ 	xorl	%edx, %edx
+ 	wrmsr
+ 
++#ifdef CONFIG_PVM_GUEST
++	movq	%r15, %rdi
++	call	__pi_pvm_relocate_kernel
++#endif
++
+ #ifdef CONFIG_X86_PIE
+ 	movq	%r15, %rdi
+ 	call	__pi_startup_64_apply_relocations
+diff --git a/arch/x86/kernel/pvm.c b/arch/x86/kernel/pvm.c
+index 2d27044eaf25..a9d3566bdf5c 100644
+--- a/arch/x86/kernel/pvm.c
++++ b/arch/x86/kernel/pvm.c
+@@ -13,9 +13,14 @@
+ #include <asm/cpufeature.h>
+ #include <asm/pvm_para.h>
+ 
++unsigned long pvm_range_start __initdata;
++unsigned long pvm_range_end __initdata;
++SYM_PIC_ALIAS(pvm_range_start);
++SYM_PIC_ALIAS(pvm_range_end);
++
+ void __init pvm_early_setup(void)
+ {
+-	if (!pvm_detect())
++	if (!pvm_range_end)
+ 		return;
+ 
+ 	setup_force_cpu_cap(X86_FEATURE_KVM_PVM_GUEST);

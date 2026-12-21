@@ -1,0 +1,75 @@
+From 5fdfbf3c65ec5b105b45b7dd6a5da21dec363a06 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Wed, 20 Aug 2025 20:04:34 +0800
+Subject: [PATCH 108/116] x86/bpf: Adapt JIT codegen for call/jmp instructions
+ to support PIE
+
+If image is NULL, ip calculated is in bottom address and func is in
+kernel image address, then the offset is valid when the kernel stays in
+the top 2G address space. However, PIE kernel image could be below top
+2G, which makes the offset out of range.  Since the length of
+PC-relative call/jmp instruction is fixed, it's pointless to calculate
+the offset without the proper image base (it has been zero until the
+last pass). Use 1 as the dummy offset to generate the instruction in the
+first pass.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+[ananos: v6.18: kept 6.18's priv_frame_ptr r9 push/pop around the call]
+(cherry picked from commit 52d24d56317f019de3097dbb711957baaa1d87e4)
+---
+ arch/x86/net/bpf_jit_comp.c | 35 ++++++++++++++++++-----------------
+ 1 file changed, 18 insertions(+), 17 deletions(-)
+
+diff --git a/arch/x86/net/bpf_jit_comp.c b/arch/x86/net/bpf_jit_comp.c
+index f9830f23bb5f..37e811b43d23 100644
+--- a/arch/x86/net/bpf_jit_comp.c
++++ b/arch/x86/net/bpf_jit_comp.c
+@@ -562,6 +562,22 @@ static int emit_patch(u8 **pprog, void *func, void *ip, u8 opcode)
+ 	u8 *prog = *pprog;
+ 	s64 offset;
+ 
++#ifdef CONFIG_X86_PIE
++	/*
++	 * If image is NULL, ip is in bottom address and func
++	 * is in kernel image address (top 2G), so the offset
++	 * is valid. However, PIE kernel image could be below
++	 * top 2G, then the offset would be out of range. Since
++	 * the length of PC-relative call/jmp is fixed, so it's
++	 * pointless to calculate the offset until the last pass.
++	 * Use 1 as the dummy offset if image is NULL.
++	*/
++	if (valid_user_address(ip)) {
++		ip = NULL;
++		func = ip + X86_PATCH_SIZE + 1;
++	}
++#endif
++
+ 	offset = func - (ip + X86_PATCH_SIZE);
+ 	if (!is_simm32(offset)) {
+ 		pr_err("Target call %p is out of range\n", func);
+@@ -2438,23 +2454,8 @@ st:			if (is_imm8(insn->off))
+ 				push_r9(&prog);
+ 				ip += 2;
+ 			}
+-
+-			/*
+-			 * If image is NULL, ip is in bottom address and func
+-			 * is in kernel image address (top 2G), so the offset
+-			 * is valid. However, PIE kernel image could be below
+-			 * top 2G, then the offset would be out of range. Since
+-			 * the length of PC-relative call(0xe8) is fixed, so it's
+-			 * pointless to calculate the offset until the last pass.
+-			 * Use 1 as the dummy offset if image is NULL.
+-			 */
+-			if (image) {
+-				ip += x86_call_depth_emit_accounting(&prog, func, ip);
+-				err = emit_call(&prog, func, ip);
+-			} else {
+-				err = emit_call(&prog, (void *)(X86_PATCH_SIZE + 1UL), 0);
+-			}
+-			if (err)
++			ip += x86_call_depth_emit_accounting(&prog, func, ip);
++			if (emit_call(&prog, func, ip))
+ 				return -EINVAL;
+ 			if (priv_frame_ptr)
+ 				pop_r9(&prog);

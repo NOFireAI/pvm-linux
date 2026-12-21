@@ -1,0 +1,264 @@
+From b7e18d39633f31380a43a54440658afc609d6952 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Tue, 6 Feb 2024 14:13:37 +0800
+Subject: [PATCH 068/116] KVM: x86/PVM: Use host PCID to reduce guest TLB
+ flushing
+
+Since the host doesn't use all PCIDs, PVM can utilize the host PCID to
+reduce guest TLB flushing. Introduce ASID to manage the host PCID for
+the guest, where an ASID is a group of host PCIDs. Each vCPU will be
+assigned an ASID when it is loaded onto a pCPU, and each guest PCID on
+this vCPU is directly mapped to its host PCID by adding the ASID of the
+vCPU. This approach can improve direct switching and reduce the
+complexity of host PCID allocation for the guest. However, this
+conflicts with the global ASID allocation in the upstream, which will be
+addressed later.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit 075da38aa139ef808609f3203edc35e9b94b2820)
+---
+ arch/x86/kvm/pvm/pvm.c | 156 ++++++++++++++++++++++++++++++++++++++++-
+ arch/x86/kvm/pvm/pvm.h |  16 +++++
+ 2 files changed, 170 insertions(+), 2 deletions(-)
+
+diff --git a/arch/x86/kvm/pvm/pvm.c b/arch/x86/kvm/pvm/pvm.c
+index cc886e548109..fa9ff8c80b8f 100644
+--- a/arch/x86/kvm/pvm/pvm.c
++++ b/arch/x86/kvm/pvm/pvm.c
+@@ -347,6 +347,132 @@ static void pvm_switch_to_host(struct vcpu_pvm *pvm)
+ 	preempt_enable();
+ }
+ 
++struct pvm_asid_data {
++	u64 asid_generation;
++	u32 max_asid;
++	u32 next_asid;
++	u32 min_asid;
++};
++
++static DEFINE_PER_CPU(struct pvm_asid_data, pvm_asid);
++
++static void __pvm_hwtlb_flush_all(void)
++{
++	__flush_tlb_all();
++}
++
++static void update_asid(struct vcpu_pvm *pvm)
++{
++	struct pvm_asid_data *asid_data = this_cpu_ptr(&pvm_asid);
++
++	if (pvm->asid_generation == asid_data->asid_generation)
++		return;
++
++	if (asid_data->next_asid > asid_data->max_asid) {
++		++asid_data->asid_generation;
++		if (!asid_data->asid_generation)
++			asid_data->asid_generation = PVM_ASID_GEN_INIT;
++		asid_data->next_asid = asid_data->min_asid;
++		__pvm_hwtlb_flush_all();
++	}
++
++	pvm->asid_generation = asid_data->asid_generation;
++	pvm->asid = asid_data->next_asid++;
++	pvm->flush_hwtlb_current = false;
++}
++
++static inline bool is_asid_clean(struct vcpu_pvm *pvm)
++{
++	struct pvm_asid_data *asid_data = this_cpu_ptr(&pvm_asid);
++
++	return pvm->asid_generation == asid_data->asid_generation;
++}
++
++static inline u32 guest_pcid_to_host_pcid(struct vcpu_pvm *pvm, u32 guest_pcid, bool is_smod)
++{
++	u32 pcid;
++
++	if (guest_pcid & ~PVM_GUEST_PCID_MASK)
++		guest_pcid = 0;
++	pcid = (pvm->asid << PVM_ASID_SHIFT) | (guest_pcid & PVM_GUEST_PCID_MASK);
++	if (!is_smod)
++		pcid |= PVM_GUEST_PTI_PCID_MASK;
++
++	return pcid;
++}
++
++static void pvm_flush_hwtlb(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_pvm *pvm = to_pvm(vcpu);
++
++	pvm->asid_generation = PVM_ASID_GEN_RESERVED;
++}
++
++static void pvm_flush_hwtlb_current(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_pvm *pvm = to_pvm(vcpu);
++
++	pvm->flush_hwtlb_current = true;
++}
++
++static void pvm_flush_hwtlb_gva(struct kvm_vcpu *vcpu, gva_t addr)
++{
++	struct kvm_mmu *mmu = vcpu->arch.mmu;
++	struct vcpu_pvm *pvm = to_pvm(vcpu);
++	int i;
++
++	if (!static_cpu_has(X86_FEATURE_PCID))
++		return;
++
++	if (!static_cpu_has(X86_FEATURE_INVPCID)) {
++		pvm_flush_hwtlb(vcpu);
++		return;
++	}
++
++	get_cpu();
++	if (!is_asid_clean(pvm)) {
++		put_cpu();
++		return;
++	}
++
++	for (i = 0; i < KVM_MMU_NUM_PREV_ROOTS; i++) {
++		if (VALID_PAGE(mmu->prev_roots[i].hpa)) {
++			u32 pcid = kvm_get_pcid(vcpu, mmu->prev_roots[i].pgd);
++			bool is_smod = !(root_to_sp(mmu->prev_roots[i].hpa)->role.word & ACC_USER_MASK);
++
++			invpcid_flush_one(guest_pcid_to_host_pcid(pvm, pcid, is_smod), addr);
++		}
++	}
++
++	put_cpu();
++}
++
++static void pvm_set_host_cr3_for_guest(struct vcpu_pvm *pvm)
++{
++	u64 hw_cr3 = __sme_set(pvm->vcpu.arch.mmu->root.hpa);
++
++	if (static_cpu_has(X86_FEATURE_PCID)) {
++		u32 pcid = pvm->vcpu.arch.cr3 & X86_CR3_PCID_MASK;
++
++		update_asid(pvm);
++
++		pcid = guest_pcid_to_host_pcid(pvm, pcid, is_smod(pvm));
++		hw_cr3 |= pcid;
++		if (!pvm->flush_hwtlb_current)
++			hw_cr3 |= CR3_NOFLUSH;
++		pvm->flush_hwtlb_current = false;
++
++		/*
++		 * if guest PCID is bigger than 7, use the fallback guest PCID
++		 * 0, which is assumed to always be force flushed.
++		 */
++		if (unlikely(!(pcid & PVM_GUEST_PCID_INDEX_MASK)))
++			hw_cr3 &= ~CR3_NOFLUSH;
++	}
++
++	this_cpu_write(cpu_tss_rw.tss_ex.enter_cr3, hw_cr3);
++}
++
+ static void pvm_set_host_cr3_for_hypervisor(struct vcpu_pvm *pvm)
+ {
+ 	unsigned long cr3;
+@@ -363,7 +489,7 @@ static void pvm_set_host_cr3_for_hypervisor(struct vcpu_pvm *pvm)
+ static void pvm_set_host_cr3(struct vcpu_pvm *pvm)
+ {
+ 	pvm_set_host_cr3_for_hypervisor(pvm);
+-	this_cpu_write(cpu_tss_rw.tss_ex.enter_cr3, pvm->vcpu.arch.mmu->root.hpa);
++	pvm_set_host_cr3_for_guest(pvm);
+ }
+ 
+ static void pvm_load_mmu_pgd(struct kvm_vcpu *vcpu, hpa_t root_hpa,
+@@ -389,6 +515,9 @@ static void pvm_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
+ 
+ 	__this_cpu_write(active_pvm_vcpu, pvm);
+ 
++	if (vcpu->cpu != cpu)
++		pvm_flush_hwtlb(vcpu);
++
+ 	indirect_branch_prediction_barrier();
+ }
+ 
+@@ -1840,9 +1969,20 @@ static int pvm_vm_init(struct kvm *kvm)
+ 	return 0;
+ }
+ 
++static void pvm_asid_data_init(void)
++{
++	struct pvm_asid_data *asid_data = this_cpu_ptr(&pvm_asid);
++
++	asid_data->asid_generation = PVM_ASID_GEN_INIT;
++	asid_data->max_asid = PVM_ASID_MAX;
++	asid_data->next_asid = PVM_ASID_MIN;
++	asid_data->min_asid = PVM_ASID_MIN;
++	__pvm_hwtlb_flush_all();
++}
++
+ static int pvm_enable_virtualization_cpu(void)
+ {
+-	/* Nothing to do */
++	pvm_asid_data_init();
+ 	return 0;
+ }
+ 
+@@ -2031,6 +2171,11 @@ static struct kvm_x86_ops pvm_x86_ops __initdata = {
+ 	.set_rflags = pvm_set_rflags,
+ 	.get_if_flag = pvm_get_if_flag,
+ 
++	.flush_tlb_all = pvm_flush_hwtlb,
++	.flush_tlb_current = pvm_flush_hwtlb_current,
++	.flush_tlb_gva = pvm_flush_hwtlb_gva,
++	.flush_tlb_guest = pvm_flush_hwtlb,
++
+ 	.vcpu_pre_run = pvm_vcpu_pre_run,
+ 	.vcpu_run = pvm_vcpu_run,
+ 	.handle_exit = pvm_handle_exit,
+@@ -2092,8 +2237,15 @@ static void pvm_exit(void)
+ }
+ module_exit(pvm_exit);
+ 
++#define TLB_NR_DYN_ASIDS	6
++
+ static int __init hardware_cap_check(void)
+ {
++	BUILD_BUG_ON(NUM_PVM_GUEST_PCID_INDEX <= TLB_NR_DYN_ASIDS);
++#ifdef CONFIG_PAGE_TABLE_ISOLATION
++	BUILD_BUG_ON(PVM_GUEST_PTI_PCID_BIT != X86_CR3_PTI_PCID_USER_BIT);
++#endif
++
+ 	/*
+ 	 * switcher can't be used when KPTI. See the comments above
+ 	 * SWITCHER_SAVE_AND_SWITCH_TO_HOST_CR3
+diff --git a/arch/x86/kvm/pvm/pvm.h b/arch/x86/kvm/pvm/pvm.h
+index c2cff6e00641..7f9f018263cc 100644
+--- a/arch/x86/kvm/pvm/pvm.h
++++ b/arch/x86/kvm/pvm/pvm.h
+@@ -28,6 +28,18 @@ extern u64 *host_mmu_root_pgd;
+ void host_mmu_destroy(void);
+ int host_mmu_init(void);
+ 
++#define PVM_ASID_SHIFT			3
++#define NUM_PVM_GUEST_PCID_INDEX	(1U << PVM_ASID_SHIFT)
++#define PVM_GUEST_PTI_PCID_BIT		11
++#define PVM_GUEST_PTI_PCID_MASK		(1U << PVM_GUEST_PTI_PCID_BIT)
++#define PVM_GUEST_PCID_INDEX_MASK	(NUM_PVM_GUEST_PCID_INDEX - 1)
++#define PVM_GUEST_PCID_MASK		(PVM_GUEST_PCID_INDEX_MASK | PVM_GUEST_PTI_PCID_MASK)
++
++#define PVM_ASID_MIN			1
++#define PVM_ASID_MAX			(((1U << PVM_GUEST_PTI_PCID_BIT) - 1) / NUM_PVM_GUEST_PCID_INDEX)
++#define PVM_ASID_GEN_RESERVED		0
++#define PVM_ASID_GEN_INIT		1
++
+ struct vcpu_pvm {
+ 	struct kvm_vcpu vcpu;
+ 
+@@ -57,6 +69,10 @@ struct vcpu_pvm {
+ 
+ 	struct gfn_to_pfn_cache pvcs_gpc;
+ 
++	bool flush_hwtlb_current;
++	u32 asid;
++	u64 asid_generation;
++
+ 	// emulated x86 msrs
+ 	u64 msr_lstar;
+ 	u64 msr_syscall_mask;

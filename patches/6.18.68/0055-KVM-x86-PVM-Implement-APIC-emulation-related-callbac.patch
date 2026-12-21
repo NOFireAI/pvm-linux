@@ -1,0 +1,66 @@
+From b8026574cebbd2024513723ab98df797c7eb548f Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Sun, 4 Feb 2024 16:13:47 +0800
+Subject: [PATCH 055/116] KVM: x86/PVM: Implement APIC emulation related
+ callbacks
+
+For PVM, APIC virtualization for the guest is supported by reusing APIC
+emulation.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit be53761c99c9167be204270c8682ce983439e496)
+---
+ arch/x86/kvm/pvm/pvm.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/arch/x86/kvm/pvm/pvm.c b/arch/x86/kvm/pvm/pvm.c
+index afbcfc8e4d3b..96f79a40c1d1 100644
+--- a/arch/x86/kvm/pvm/pvm.c
++++ b/arch/x86/kvm/pvm/pvm.c
+@@ -505,6 +505,25 @@ static int pvm_get_cpl(struct kvm_vcpu *vcpu)
+ 	return 3;
+ }
+ 
++static void pvm_deliver_interrupt(struct kvm_lapic *apic, int delivery_mode,
++				  int trig_mode, int vector)
++{
++	struct kvm_vcpu *vcpu = apic->vcpu;
++
++	kvm_lapic_set_irr(vector, apic);
++	kvm_make_request(KVM_REQ_EVENT, vcpu);
++	kvm_vcpu_kick(vcpu);
++}
++
++static void pvm_refresh_apicv_exec_ctrl(struct kvm_vcpu *vcpu)
++{
++}
++
++static bool pvm_apic_init_signal_blocked(struct kvm_vcpu *vcpu)
++{
++	return false;
++}
++
+ static void pvm_setup_mce(struct kvm_vcpu *vcpu)
+ {
+ }
+@@ -1016,6 +1035,8 @@ static struct kvm_x86_ops pvm_x86_ops __initdata = {
+ 	.vcpu_pre_run = pvm_vcpu_pre_run,
+ 	.vcpu_run = pvm_vcpu_run,
+ 	.handle_exit = pvm_handle_exit,
++	.refresh_apicv_exec_ctrl = pvm_refresh_apicv_exec_ctrl,
++	.deliver_interrupt = pvm_deliver_interrupt,
+ 
+ 	.vcpu_after_set_cpuid = pvm_vcpu_after_set_cpuid,
+ 
+@@ -1025,8 +1046,10 @@ static struct kvm_x86_ops pvm_x86_ops __initdata = {
+ 
+ 	.setup_mce = pvm_setup_mce,
+ 
++	.apic_init_signal_blocked = pvm_apic_init_signal_blocked,
+ 	.msr_filter_changed = pvm_msr_filter_changed,
+ 	.complete_emulated_msr = kvm_complete_insn_gp,
++	.vcpu_deliver_sipi_vector = kvm_vcpu_deliver_sipi_vector,
+ };
+ 
+ static struct kvm_x86_init_ops pvm_init_ops __initdata = {

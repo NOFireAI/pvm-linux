@@ -1,0 +1,278 @@
+From 754e26a02c8eb6a60f394df88f1f3eed747eaf97 Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Thu, 4 Jan 2024 11:51:45 +0800
+Subject: [PATCH 036/116] KVM: x86/mmu: Adapt shadow MMU for PVM
+
+In PVM, shadow MMU is used for guest MMU virtualization. However, it
+needs some changes to adapt for PVM:
+
+1. In PVM, hardware CR4.LA57 is not changed, so the paging level of
+   shadow MMU should be same as host. If the guest paging level is 4 and
+   host paging level is 5, then it performs like shadow NPT MMU and
+   'root_role.passthrough' is set as true.
+
+2. PVM guest needs to access the host switcher, so some host mapping PGD
+   entries will be cloned into the guest shadow paging table during the
+   root SP allocation. These cloned host PGD entries are not marked as MMU
+   present, so they can't be cleared by write-protecting. Additionally, in
+   order to avoid modifying those cloned host PGD entries in the #PF
+   handling path, a new callback is introduced to check the fault of the
+   guest virtual address before walking the guest page table. This ensures
+   that the guest cannot overwrite the host entries in the root SP.
+
+3. If the guest paging level is 4 and the host paging level is 5, then the
+   last PGD entry in the root SP is allowed to be overwritten if the guest
+   tries to build a new allowed mapping under this PGD entry. In this case,
+   the host P4D entries in the table pointed to by the last PGD entry
+   should also be cloned during the new P4D SP allocation. These cloned P4D
+   entries are also not marked as MMU present. A new bit in the
+   'kvm_mmu_page_role' is used to mark this special SP. When zapping this
+   SP, its parent PTE will be set to the original host PGD PTEs instead of
+   clearing it.
+
+4. The user bit in the SPTE of guest mapping should be forced to be set
+   for PVM, as the guest is always running in hardware CPL3.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+[ananos: v6.18: 6.18 compares the child role in kvm_mmu_get_child_sp()'s -EEXIST check, so host_mmu_la57_top_p4d is set before it; the role bit comes from the spare bits next to 6.18's is_mirror; disallowed_va sits next to the external SPT ops]
+(cherry picked from commit 284ef44b2150903b27e754f4cb70ae72d06a522b)
+---
+ arch/x86/include/asm/kvm-x86-ops.h |  1 +
+ arch/x86/include/asm/kvm_host.h    | 11 +++-
+ arch/x86/kvm/mmu/mmu.c             | 86 +++++++++++++++++++++++++++++-
+ arch/x86/kvm/mmu/paging_tmpl.h     |  4 ++
+ arch/x86/kvm/mmu/spte.c            |  4 ++
+ 5 files changed, 104 insertions(+), 2 deletions(-)
+
+diff --git a/arch/x86/include/asm/kvm-x86-ops.h b/arch/x86/include/asm/kvm-x86-ops.h
+index 40a263b6b50f..1e5dde36b91f 100644
+--- a/arch/x86/include/asm/kvm-x86-ops.h
++++ b/arch/x86/include/asm/kvm-x86-ops.h
+@@ -99,6 +99,7 @@ KVM_X86_OP_OPTIONAL(link_external_spt)
+ KVM_X86_OP_OPTIONAL(set_external_spte)
+ KVM_X86_OP_OPTIONAL(free_external_spt)
+ KVM_X86_OP_OPTIONAL(remove_external_spte)
++KVM_X86_OP_OPTIONAL_RET0(disallowed_va)
+ KVM_X86_OP(has_wbinvd_exit)
+ KVM_X86_OP(get_l2_tsc_offset)
+ KVM_X86_OP(get_l2_tsc_multiplier)
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index 319aeac052f1..b15c42358ed5 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -359,7 +359,8 @@ union kvm_mmu_page_role {
+ 		unsigned guest_mode:1;
+ 		unsigned passthrough:1;
+ 		unsigned is_mirror:1;
+-		unsigned :4;
++		unsigned host_mmu_la57_top_p4d:1;
++		unsigned :3;
+ 
+ 		/*
+ 		 * This is left at the top of the word so that
+@@ -1568,6 +1569,12 @@ struct kvm_arch {
+ 	spinlock_t tdp_mmu_pages_lock;
+ #endif /* CONFIG_X86_64 */
+ 
++	/*
++	 * The root page table contains the host mapping PGDs, which will be
++	 * cloned into the guest's root SP during the root SP allocation.
++	 */
++	u64 *host_mmu_root_pgd;
++
+ 	/*
+ 	 * If set, at least one shadow root has been allocated. This flag
+ 	 * is used as one input when determining whether certain memslot
+@@ -1875,6 +1882,8 @@ struct kvm_x86_ops {
+ 	int (*remove_external_spte)(struct kvm *kvm, gfn_t gfn, enum pg_level level,
+ 				    kvm_pfn_t pfn_for_gfn);
+ 
++	bool (*disallowed_va)(struct kvm_vcpu *vcpu, u64 la);
++
+ 	bool (*has_wbinvd_exit)(void);
+ 
+ 	u64 (*get_l2_tsc_offset)(struct kvm_vcpu *vcpu);
+diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
+index 662178e48441..6afe4f1881fa 100644
+--- a/arch/x86/kvm/mmu/mmu.c
++++ b/arch/x86/kvm/mmu/mmu.c
+@@ -1847,6 +1847,18 @@ static unsigned kvm_page_table_hashfn(gfn_t gfn)
+ 	return hash_64(gfn, KVM_MMU_HASH_SHIFT);
+ }
+ 
++#define HOST_ROOT_LEVEL (pgtable_l5_enabled() ? PT64_ROOT_5LEVEL : PT64_ROOT_4LEVEL)
++
++static inline bool pvm_mmu_p4d_at_la57_pgd511(struct kvm *kvm, u64 *sptep)
++{
++	if (!pgtable_l5_enabled())
++		return false;
++	if (!kvm->arch.host_mmu_root_pgd)
++		return false;
++
++	return sptep_to_sp(sptep)->role.level == 5 && spte_index(sptep) == 511;
++}
++
+ static void mmu_page_add_parent_pte(struct kvm *kvm,
+ 				    struct kvm_mmu_memory_cache *cache,
+ 				    struct kvm_mmu_page *sp, u64 *parent_pte)
+@@ -1867,7 +1879,10 @@ static void drop_parent_pte(struct kvm *kvm, struct kvm_mmu_page *sp,
+ 			    u64 *parent_pte)
+ {
+ 	mmu_page_remove_parent_pte(kvm, sp, parent_pte);
+-	mmu_spte_clear_no_track(parent_pte);
++	if (!unlikely(sp->role.host_mmu_la57_top_p4d))
++		mmu_spte_clear_no_track(parent_pte);
++	else
++		__update_clear_spte_fast(parent_pte, kvm->arch.host_mmu_root_pgd[511]);
+ }
+ 
+ static void mark_unsync(u64 *spte);
+@@ -2388,6 +2403,15 @@ static struct kvm_mmu_page *kvm_mmu_alloc_shadow_page(struct kvm *kvm,
+ 	list_add(&sp->link, &kvm->arch.active_mmu_pages);
+ 	kvm_account_mmu_page(kvm, sp);
+ 
++	/* install host mmu entries when PVM */
++	if (kvm->arch.host_mmu_root_pgd && role.level == HOST_ROOT_LEVEL) {
++		memcpy(sp->spt, kvm->arch.host_mmu_root_pgd, PAGE_SIZE);
++	} else if (role.host_mmu_la57_top_p4d) {
++		u64 *p4d = __va(kvm->arch.host_mmu_root_pgd[511] & SPTE_BASE_ADDR_MASK);
++
++		memcpy(sp->spt, p4d, PAGE_SIZE);
++	}
++
+ 	sp->gfn = gfn;
+ 	sp->role = role;
+ 	hlist_add_head(&sp->hash_link, sp_list);
+@@ -2450,6 +2474,7 @@ static union kvm_mmu_page_role kvm_mmu_child_role(u64 *sptep, bool direct,
+ 	role.access = access;
+ 	role.direct = direct;
+ 	role.passthrough = 0;
++	role.host_mmu_la57_top_p4d = 0;
+ 
+ 	WARN_ON_ONCE(role.invalid);
+ 	role.invalid = 0;
+@@ -2494,6 +2519,9 @@ static struct kvm_mmu_page *kvm_mmu_get_child_sp(struct kvm_vcpu *vcpu,
+ {
+ 	union kvm_mmu_page_role role = kvm_mmu_child_role(sptep, direct, access);
+ 
++	if (unlikely(pvm_mmu_p4d_at_la57_pgd511(vcpu->kvm, sptep)))
++		role.host_mmu_la57_top_p4d = 1;
++
+ 	if (is_shadow_present_pte(*sptep) &&
+ 	    !is_large_pte(*sptep) &&
+ 	    spte_to_child_sp(*sptep) &&
+@@ -2594,6 +2622,18 @@ static void __link_shadow_page(struct kvm *kvm,
+ 
+ 	spte = make_nonleaf_spte(sp->spt, sp_ad_disabled(sp));
+ 
++	/* for PVM, if the host has NX, force guest SMEP */
++	if (kvm->arch.host_mmu_root_pgd && cpu_feature_enabled(X86_FEATURE_NX)) {
++		struct kvm_mmu_page *parent = sptep_to_sp(sptep);
++
++		/*
++		 * validate_pvm_indirect_access() enables user sp linked beneath
++		 * kernel sp.
++		 */
++		if (!(parent->role.access & ACC_USER_MASK) && (sp->role.access & ACC_USER_MASK))
++			spte |= shadow_nx_mask;
++	}
++
+ 	mmu_spte_set(sptep, spte);
+ 
+ 	mmu_page_add_parent_pte(kvm, cache, sp, sptep);
+@@ -2617,6 +2657,40 @@ static void link_shadow_page(struct kvm_vcpu *vcpu, u64 *sptep,
+ 	__link_shadow_page(vcpu->kvm, &vcpu->arch.mmu_pte_list_desc_cache, sptep, sp, true);
+ }
+ 
++static unsigned validate_pvm_indirect_access(struct kvm_vcpu *vcpu, u64 *sptep,
++					     unsigned access, unsigned leaf_access)
++{
++	/*
++	 * return directly when non-pvm or it is going to create user sp/spte
++	 * which is allowed under both kernel and user sp
++	 */
++	if (!vcpu->kvm->arch.host_mmu_root_pgd || (leaf_access & ACC_USER_MASK))
++		return access;
++
++	access &= ~ACC_USER_MASK;
++
++	if (is_shadow_present_pte(*sptep) && !is_large_pte(*sptep)) {
++		struct kvm_mmu_page *child;
++
++		/*
++		 * For the pvm indirect sp, if the previous linked child
++		 * is for user pagetable, no kernel sp/page should be
++		 * mapped under the child, so the child should be updated
++		 * if it is the case.  It is not possible the case for
++		 * current Linux PVM guest, but this check has to be examed
++		 * for correctness.
++		 */
++		child = spte_to_child_sp(*sptep);
++		if (!(child->role.access & ACC_USER_MASK))
++			return access;
++
++		drop_parent_pte(vcpu->kvm, child, sptep);
++		kvm_flush_remote_tlbs_sptep(vcpu->kvm, sptep);
++	}
++
++	return access;
++}
++
+ static void validate_direct_spte(struct kvm_vcpu *vcpu, u64 *sptep,
+ 				   unsigned direct_access)
+ {
+@@ -5819,6 +5893,16 @@ static void kvm_init_shadow_mmu(struct kvm_vcpu *vcpu,
+ 	/* KVM uses PAE paging whenever the guest isn't using 64-bit paging. */
+ 	root_role.level = max_t(u32, root_role.level, PT32E_ROOT_LEVEL);
+ 
++	/* Shadow MMU level should be the same as host for PVM */
++	if (vcpu->kvm->arch.host_mmu_root_pgd) {
++		if (root_role.level != HOST_ROOT_LEVEL) {
++			root_role.level = HOST_ROOT_LEVEL;
++			root_role.passthrough = 1;
++		}
++		if (static_call(kvm_x86_get_cpl)(vcpu) == 0)
++			root_role.access &= ~ACC_USER_MASK;
++	}
++
+ 	/*
+ 	 * KVM forces EFER.NX=1 when TDP is disabled, reflect it in the MMU role.
+ 	 * KVM uses NX when TDP is disabled to handle a variety of scenarios,
+diff --git a/arch/x86/kvm/mmu/paging_tmpl.h b/arch/x86/kvm/mmu/paging_tmpl.h
+index ec265eb196da..14fa9bdc5d01 100644
+--- a/arch/x86/kvm/mmu/paging_tmpl.h
++++ b/arch/x86/kvm/mmu/paging_tmpl.h
+@@ -343,6 +343,9 @@ static int FNAME(walk_addr_generic)(struct guest_walker *walker,
+ 			goto error;
+ 		--walker->level;
+ 	}
++
++	if (static_call(kvm_x86_disallowed_va)(vcpu, addr))
++		goto error;
+ #endif
+ 	walker->max_level = walker->level;
+ 
+@@ -686,6 +689,7 @@ static int FNAME(fetch)(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault,
+ 
+ 		table_gfn = gw->table_gfn[it.level - 2];
+ 		access = gw->pt_access[it.level - 2];
++		access = validate_pvm_indirect_access(vcpu, it.sptep, access, direct_access);
+ 		sp = kvm_mmu_get_child_sp(vcpu, it.sptep, table_gfn,
+ 					  false, access);
+ 
+diff --git a/arch/x86/kvm/mmu/spte.c b/arch/x86/kvm/mmu/spte.c
+index 37647afde7d3..e0b2ba230ec1 100644
+--- a/arch/x86/kvm/mmu/spte.c
++++ b/arch/x86/kvm/mmu/spte.c
+@@ -236,6 +236,10 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
+ 	if (pte_access & ACC_USER_MASK)
+ 		spte |= shadow_user_mask;
+ 
++	/* PVM guest is always running in hardware CPL3. */
++	if (vcpu->kvm->arch.host_mmu_root_pgd)
++		spte |= shadow_user_mask;
++
+ 	if (level > PG_LEVEL_4K)
+ 		spte |= PT_PAGE_SIZE_MASK;
+ 

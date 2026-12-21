@@ -1,0 +1,309 @@
+From f9a3d101886f8946807b44c4388635542a15755b Mon Sep 17 00:00:00 2001
+From: Anastassios Nanos <ananos@nofire.ai>
+Date: Wed, 14 Oct 2026 11:12:07 +0000
+Subject: [PATCH 113/116] KVM: x86/PVM: Adapt to the 6.18 KVM interfaces
+
+The PVM vendor module was written against the 6.12 KVM internals. Adapt
+it to what changed since:
+
+- linux/entry-kvm.h is linux/entry-virt.h, which no longer pulls in
+  linux/kvm_host.h; include it directly.
+- is_noncanonical_address() takes the access flags: guest #PF addresses
+  are plain linear addresses, MSR values use is_noncanonical_msr_address().
+- guest_cpuid_has() is reserved for XSAVES; feature checks use
+  guest_cpu_cap_has().
+- kvm_update_cpuid_runtime() is private to cpuid.c and the dynamic CPUID
+  bits are refreshed lazily, so a CR4.OSXSAVE/PKE change marks them dirty.
+- kvm_{get,set}_msr() are kvm_emulate_msr_{read,write}(), and
+  rdmsrl_safe() is rdmsrq_safe().
+- vcpu_run() takes KVM_RUN_* flags, and set_dr6() is gone in favour of
+  KVM_RUN_LOAD_GUEST_DR6, which KVM only requests with
+  KVM_DEBUGREG_WONT_EXIT -- PVM never sets it, so warn as set_dr6() did.
+- msr_filter_changed() became the mandatory recalc_intercepts(); PVM
+  intercepts every MSR access, so there is nothing to recalculate.
+- get_cpl_no_cache() and get_entry_info() are mandatory: the CPL is PVM
+  state rather than a cached register, and PVM delivers events itself,
+  with no hardware entry interruption info for the kvm_entry trace.
+- modpost wants a MODULE_DESCRIPTION().
+- kvm_x86_nested_ops are static calls that warn on a NULL mandatory
+  op at module load. PVM has no nested virtualization, so give it stubs;
+  KVM only calls them in guest mode or with nested_ops->enabled set.
+
+Signed-off-by: Anastassios Nanos <ananos@nofire.ai>
+---
+ arch/x86/kvm/pvm/pvm.c | 123 +++++++++++++++++++++++++++++++++--------
+ 1 file changed, 100 insertions(+), 23 deletions(-)
+
+diff --git a/arch/x86/kvm/pvm/pvm.c b/arch/x86/kvm/pvm/pvm.c
+index 0663aab03ebb..b6529a86f456 100644
+--- a/arch/x86/kvm/pvm/pvm.c
++++ b/arch/x86/kvm/pvm/pvm.c
+@@ -12,7 +12,8 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/module.h>
+-#include <linux/entry-kvm.h>
++#include <linux/entry-virt.h>
++#include <linux/kvm_host.h>
+ 
+ #include <asm/gsseg.h>
+ #include <asm/io_bitmap.h>
+@@ -29,6 +30,7 @@
+ #include "mmu/spte.h"
+ 
+ MODULE_AUTHOR("AntGroup");
++MODULE_DESCRIPTION("KVM support for Pagetable-based Virtual Machine (PVM)");
+ MODULE_LICENSE("GPL");
+ 
+ static bool __read_mostly enable_cpuid_intercept = 0;
+@@ -167,7 +169,7 @@ static __always_inline bool pvm_guest_allowed_va(struct kvm_vcpu *vcpu, u64 va)
+ 
+ static bool pvm_disallowed_va(struct kvm_vcpu *vcpu, u64 va)
+ {
+-	if (is_noncanonical_address(va, vcpu))
++	if (is_noncanonical_address(va, vcpu, 0))
+ 		return true;
+ 
+ 	return !pvm_guest_allowed_va(vcpu, va);
+@@ -177,7 +179,7 @@ static void __set_cpuid_faulting(bool on)
+ {
+ 	u64 msrval;
+ 
+-	rdmsrl_safe(MSR_MISC_FEATURES_ENABLES, &msrval);
++	rdmsrq_safe(MSR_MISC_FEATURES_ENABLES, &msrval);
+ 	msrval &= ~MSR_MISC_FEATURES_ENABLES_CPUID_FAULT;
+ 	msrval |= (on << MSR_MISC_FEATURES_ENABLES_CPUID_FAULT_BIT);
+ 	wrmsrl(MSR_MISC_FEATURES_ENABLES, msrval);
+@@ -889,9 +891,12 @@ static int pvm_get_feature_msr(u32 msr, u64 *data)
+ 	return 1;
+ }
+ 
+-static void pvm_msr_filter_changed(struct kvm_vcpu *vcpu)
++static void pvm_recalc_intercepts(struct kvm_vcpu *vcpu)
+ {
+-	/* Accesses to MSRs are emulated in hypervisor, nothing to do here. */
++	/*
++	 * Nothing to recalculate: PVM intercepts every MSR access and the
++	 * guest runs in ring 3, so there are no hardware intercepts to update.
++	 */
+ }
+ 
+ static inline bool is_pvm_feature_control_msr_valid(struct vcpu_pvm *pvm,
+@@ -1032,7 +1037,7 @@ static int pvm_set_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 		pvm->msr_star = data;
+ 		break;
+ 	case MSR_LSTAR:
+-		if (is_noncanonical_address(msr_info->data, vcpu))
++		if (is_noncanonical_msr_address(msr_info->data, vcpu))
+ 			return 1;
+ 		pvm->msr_lstar = data;
+ 		break;
+@@ -1077,9 +1082,9 @@ static int pvm_set_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	case MSR_IA32_BNDCFGS:
+ 		if (!kvm_mpx_supported() ||
+ 		    (!msr_info->host_initiated &&
+-		     !guest_cpuid_has(vcpu, X86_FEATURE_MPX)))
++		     !guest_cpu_cap_has(vcpu, X86_FEATURE_MPX)))
+ 			return 1;
+-		if (is_noncanonical_address(data & PAGE_MASK, vcpu) ||
++		if (is_noncanonical_msr_address(data & PAGE_MASK, vcpu) ||
+ 		    (data & MSR_IA32_BNDCFGS_RSVD))
+ 			return 1;
+ 		/*
+@@ -1122,8 +1127,8 @@ static int pvm_set_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 		}
+ 		break;
+ 	case MSR_PVM_EVENT_ENTRY:
+-		if (is_noncanonical_address(data, vcpu) ||
+-		    is_noncanonical_address(data + 512, vcpu)) {
++		if (is_noncanonical_msr_address(data, vcpu) ||
++		    is_noncanonical_msr_address(data + 512, vcpu)) {
+ 			kvm_make_request(KVM_REQ_TRIPLE_FAULT, vcpu);
+ 			return 1;
+ 		}
+@@ -1185,7 +1190,7 @@ static void pvm_set_cr4(struct kvm_vcpu *vcpu, unsigned long cr4)
+ 	vcpu->arch.cr4 = cr4;
+ 
+ 	if ((cr4 ^ old_cr4) & (X86_CR4_OSXSAVE | X86_CR4_PKE))
+-		kvm_update_cpuid_runtime(vcpu);
++		vcpu->arch.cpuid_dynamic_bits_dirty = true;
+ }
+ 
+ static void pvm_get_segment(struct kvm_vcpu *vcpu,
+@@ -1246,6 +1251,17 @@ static int pvm_get_cpl(struct kvm_vcpu *vcpu)
+ 	return 3;
+ }
+ 
++/*
++ * PVM delivers events to the guest itself, through the switcher; there is no
++ * hardware entry interruption information to report to the kvm_entry trace.
++ */
++static void pvm_get_entry_info(struct kvm_vcpu *vcpu, u32 *intr_info,
++			       u32 *error_code)
++{
++	*intr_info = 0;
++	*error_code = 0;
++}
++
+ static void pvm_set_segment(struct kvm_vcpu *vcpu, struct kvm_segment *var, int seg)
+ {
+ 	struct vcpu_pvm *pvm = to_pvm(vcpu);
+@@ -1746,7 +1762,7 @@ static int handle_hc_load_pagetables(struct kvm_vcpu *vcpu, unsigned long flags,
+ 
+ 	if (!(flags & PVM_LOAD_PGTBL_FLAGS_LA57))
+ 		cr4 &= ~X86_CR4_LA57;
+-	else if (guest_cpuid_has(vcpu, X86_FEATURE_LA57))
++	else if (guest_cpu_cap_has(vcpu, X86_FEATURE_LA57))
+ 		cr4 |= X86_CR4_LA57;
+ 
+ 	if (cr4 != vcpu->arch.cr4) {
+@@ -1874,7 +1890,7 @@ static int handle_hc_rdmsr(struct kvm_vcpu *vcpu, u32 index)
+ {
+ 	u64 value = 0;
+ 
+-	kvm_get_msr(vcpu, index, &value);
++	kvm_emulate_msr_read(vcpu, index, &value);
+ 	kvm_rax_write(vcpu, value);
+ 
+ 	return 1;
+@@ -1888,7 +1904,7 @@ static int handle_hc_rdmsr(struct kvm_vcpu *vcpu, u32 index)
+  */
+ static int handle_hc_wrmsr(struct kvm_vcpu *vcpu, u32 index, u64 value)
+ {
+-	if (kvm_set_msr(vcpu, index, value))
++	if (kvm_emulate_msr_write(vcpu, index, value))
+ 		kvm_rax_write(vcpu, -EIO);
+ 	else
+ 		kvm_rax_write(vcpu, 0);
+@@ -2357,11 +2373,6 @@ static void pvm_sync_dirty_debug_regs(struct kvm_vcpu *vcpu)
+ 	WARN_ONCE(1, "pvm never sets KVM_DEBUGREG_WONT_EXIT\n");
+ }
+ 
+-static void pvm_set_dr6(struct kvm_vcpu *vcpu, unsigned long val)
+-{
+-	WARN_ONCE(1, "pvm never sets KVM_DEBUGREG_WONT_EXIT\n");
+-}
+-
+ static void pvm_set_dr7(struct kvm_vcpu *vcpu, unsigned long val)
+ {
+ 	to_pvm(vcpu)->guest_dr7 = val;
+@@ -2586,11 +2597,15 @@ static inline void pvm_load_host_xsave_state(struct kvm_vcpu *vcpu)
+ 	}
+ }
+ 
+-static fastpath_t pvm_vcpu_run(struct kvm_vcpu *vcpu, bool force_immediate_exit)
++static fastpath_t pvm_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+ {
+ 	struct vcpu_pvm *pvm = to_pvm(vcpu);
++	bool force_immediate_exit = run_flags & KVM_RUN_FORCE_IMMEDIATE_EXIT;
+ 	bool is_smod_before_run = is_smod(pvm);
+ 
++	WARN_ONCE(run_flags & KVM_RUN_LOAD_GUEST_DR6,
++		  "pvm never sets KVM_DEBUGREG_WONT_EXIT\n");
++
+ 	/*
+ 	 * Don't enter guest if guest state is invalid, let the exit handler
+ 	 * start emulation until we arrive back to a valid state.
+@@ -3003,7 +3018,67 @@ struct kvm_pmu_ops dummy_pmu_ops __initdata = {
+ };
+ //========== end of dummy pmu =============
+ 
+-struct kvm_x86_nested_ops pvm_nested_ops = {};
++/*
++ * PVM has no nested virtualization. KVM warns on a NULL mandatory nested
++ * op, but only calls them in guest mode or when nested_ops->enabled is set.
++ */
++static void pvm_nested_leave(struct kvm_vcpu *vcpu)
++{
++}
++
++static bool pvm_nested_is_exception_vmexit(struct kvm_vcpu *vcpu, u8 vector,
++					   u32 error_code)
++{
++	return false;
++}
++
++static int pvm_nested_check_events(struct kvm_vcpu *vcpu)
++{
++	return 0;
++}
++
++static void pvm_nested_triple_fault(struct kvm_vcpu *vcpu)
++{
++}
++
++static int pvm_nested_get_state(struct kvm_vcpu *vcpu,
++				struct kvm_nested_state __user *user_kvm_nested_state,
++				unsigned int user_data_size)
++{
++	return 0;
++}
++
++static int pvm_nested_set_state(struct kvm_vcpu *vcpu,
++				struct kvm_nested_state __user *user_kvm_nested_state,
++				struct kvm_nested_state *kvm_state)
++{
++	return -EINVAL;
++}
++
++static bool pvm_nested_get_nested_state_pages(struct kvm_vcpu *vcpu)
++{
++	return true;
++}
++
++#ifdef CONFIG_KVM_HYPERV
++static void pvm_nested_hv_inject_synthetic_vmexit_post_tlb_flush(struct kvm_vcpu *vcpu)
++{
++}
++#endif
++
++struct kvm_x86_nested_ops pvm_nested_ops = {
++	.leave_nested = pvm_nested_leave,
++	.is_exception_vmexit = pvm_nested_is_exception_vmexit,
++	.check_events = pvm_nested_check_events,
++	.triple_fault = pvm_nested_triple_fault,
++	.get_state = pvm_nested_get_state,
++	.set_state = pvm_nested_set_state,
++	.get_nested_state_pages = pvm_nested_get_nested_state_pages,
++#ifdef CONFIG_KVM_HYPERV
++	.hv_inject_synthetic_vmexit_post_tlb_flush =
++		pvm_nested_hv_inject_synthetic_vmexit_post_tlb_flush,
++#endif
++};
+ 
+ static struct kvm_x86_ops pvm_x86_ops __initdata = {
+ 	.name = KBUILD_MODNAME,
+@@ -3036,6 +3111,8 @@ static struct kvm_x86_ops pvm_x86_ops __initdata = {
+ 	.get_segment = pvm_get_segment,
+ 	.set_segment = pvm_set_segment,
+ 	.get_cpl = pvm_get_cpl,
++	/* The CPL is PVM state, not a cached register. */
++	.get_cpl_no_cache = pvm_get_cpl,
+ 	.get_cs_db_l_bits = pvm_get_cs_db_l_bits,
+ 	.is_valid_cr0 = pvm_is_valid_cr0,
+ 	.set_cr0 = pvm_set_cr0,
+@@ -3047,7 +3124,6 @@ static struct kvm_x86_ops pvm_x86_ops __initdata = {
+ 	.set_gdt = pvm_set_gdt,
+ 	.get_idt = pvm_get_idt,
+ 	.set_idt = pvm_set_idt,
+-	.set_dr6 = pvm_set_dr6,
+ 	.set_dr7 = pvm_set_dr7,
+ 	.sync_dirty_debug_regs = pvm_sync_dirty_debug_regs,
+ 	.cache_reg = pvm_cache_reg,
+@@ -3079,6 +3155,7 @@ static struct kvm_x86_ops pvm_x86_ops __initdata = {
+ 	.enable_irq_window = enable_irq_window,
+ 	.refresh_apicv_exec_ctrl = pvm_refresh_apicv_exec_ctrl,
+ 	.deliver_interrupt = pvm_deliver_interrupt,
++	.get_entry_info = pvm_get_entry_info,
+ 
+ 	.get_exit_info = pvm_get_exit_info,
+ 
+@@ -3099,7 +3176,7 @@ static struct kvm_x86_ops pvm_x86_ops __initdata = {
+ #endif
+ 
+ 	.apic_init_signal_blocked = pvm_apic_init_signal_blocked,
+-	.msr_filter_changed = pvm_msr_filter_changed,
++	.recalc_intercepts = pvm_recalc_intercepts,
+ 	.complete_emulated_msr = kvm_complete_insn_gp,
+ 	.vcpu_deliver_sipi_vector = kvm_vcpu_deliver_sipi_vector,
+ 

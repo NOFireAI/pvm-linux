@@ -1,0 +1,86 @@
+From 921b0a7ac1dde10ec4d48be09f7e1e8c3faa49c1 Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Tue, 9 Jan 2024 20:07:03 +0800
+Subject: [PATCH 038/116] KVM: x86: Add PVM virtual MSRs into
+ emulated_msrs_all[]
+
+Add PVM virtual MSRs to emulated_msrs_all[], enabling the saving and
+restoration of VM states.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit 60e7fa593e48af80895dc629536e3b13fff4d3c5)
+---
+ arch/x86/kvm/svm/svm.c | 4 ++++
+ arch/x86/kvm/vmx/vmx.c | 4 ++++
+ arch/x86/kvm/x86.c     | 6 ++++++
+ 3 files changed, 14 insertions(+)
+
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+index 518cb53b6c44..492712d0a59e 100644
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -34,6 +34,7 @@
+ #include <asm/apic.h>
+ #include <asm/msr.h>
+ #include <asm/perf_event.h>
++#include <asm/pvm_para.h>
+ #include <asm/tlbflush.h>
+ #include <asm/desc.h>
+ #include <asm/debugreg.h>
+@@ -4516,6 +4517,9 @@ static bool svm_has_emulated_msr(struct kvm *kvm, u32 index)
+ 	case MSR_IA32_MCG_EXT_CTL:
+ 	case KVM_FIRST_EMULATED_VMX_MSR ... KVM_LAST_EMULATED_VMX_MSR:
+ 		return false;
++	case PVM_VIRTUAL_MSR_BASE ... PVM_VIRTUAL_MSR_MAX:
++		/* This is PVM only. */
++		return false;
+ 	case MSR_IA32_SMBASE:
+ 		if (!IS_ENABLED(CONFIG_KVM_SMM))
+ 			return false;
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+index cc86aac67ef7..f8f18696f435 100644
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -43,6 +43,7 @@
+ #include <asm/irq_remapping.h>
+ #include <asm/reboot.h>
+ #include <asm/perf_event.h>
++#include <asm/pvm_para.h>
+ #include <asm/mmu_context.h>
+ #include <asm/mshyperv.h>
+ #include <asm/msr.h>
+@@ -7045,6 +7046,9 @@ bool vmx_has_emulated_msr(struct kvm *kvm, u32 index)
+ 	case MSR_AMD64_TSC_RATIO:
+ 		/* This is AMD only.  */
+ 		return false;
++	case PVM_VIRTUAL_MSR_BASE ... PVM_VIRTUAL_MSR_MAX:
++		/* This is PVM only. */
++		return false;
+ 	default:
+ 		return true;
+ 	}
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 99dd27c20299..d3be5908e0e0 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -83,6 +83,7 @@
+ #include <asm/intel_pt.h>
+ #include <asm/emulate_prefix.h>
+ #include <asm/sgx.h>
++#include <asm/pvm_para.h>
+ #include <clocksource/hyperv_timer.h>
+ 
+ #define CREATE_TRACE_POINTS
+@@ -412,6 +413,11 @@ static const u32 emulated_msrs_all[] = {
+ 	MSR_KVM_ASYNC_PF_EN, MSR_KVM_STEAL_TIME,
+ 	MSR_KVM_PV_EOI_EN, MSR_KVM_ASYNC_PF_INT, MSR_KVM_ASYNC_PF_ACK,
+ 
++	MSR_PVM_LINEAR_ADDRESS_RANGE,
++	MSR_PVM_VCPU_STRUCT,
++	MSR_PVM_EVENT_ENTRY,
++	MSR_PVM_RETU_RIP,
++
+ 	MSR_IA32_TSC_ADJUST,
+ 	MSR_IA32_TSC_DEADLINE,
+ 	MSR_IA32_ARCH_CAPABILITIES,

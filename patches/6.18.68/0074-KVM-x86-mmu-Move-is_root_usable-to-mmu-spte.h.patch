@@ -1,0 +1,74 @@
+From 464eda7be365f3bd90e934aba5476121703f9eb0 Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Thu, 31 Jul 2025 17:39:07 +0800
+Subject: [PATCH 074/116] KVM: x86/mmu: Move is_root_usable() to mmu/spte.h
+
+Move is_root_usable() to mmu/spte.h, which will be used in PVM module
+later.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit aacadb0f10ef46d918460a2426bc123f9b8085fd)
+---
+ arch/x86/kvm/mmu/mmu.c  | 18 ------------------
+ arch/x86/kvm/mmu/spte.h | 18 ++++++++++++++++++
+ 2 files changed, 18 insertions(+), 18 deletions(-)
+
+diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
+index 21d53d4ff4ff..e476967005d0 100644
+--- a/arch/x86/kvm/mmu/mmu.c
++++ b/arch/x86/kvm/mmu/mmu.c
+@@ -5141,24 +5141,6 @@ static void nonpaging_init_context(struct kvm_mmu *context)
+ 	context->sync_spte = NULL;
+ }
+ 
+-static inline bool is_root_usable(struct kvm_mmu_root_info *root, gpa_t pgd,
+-				  union kvm_mmu_page_role role)
+-{
+-	struct kvm_mmu_page *sp;
+-
+-	if (!VALID_PAGE(root->hpa))
+-		return false;
+-
+-	if (!role.direct && pgd != root->pgd)
+-		return false;
+-
+-	sp = root_to_sp(root->hpa);
+-	if (WARN_ON_ONCE(!sp))
+-		return false;
+-
+-	return role.word == sp->role.word;
+-}
+-
+ /*
+  * Find out if a previously cached root matching the new pgd/role is available,
+  * and insert the current root as the MRU in the cache.
+diff --git a/arch/x86/kvm/mmu/spte.h b/arch/x86/kvm/mmu/spte.h
+index 3133f066927e..52d13d9a7b4a 100644
+--- a/arch/x86/kvm/mmu/spte.h
++++ b/arch/x86/kvm/mmu/spte.h
+@@ -290,6 +290,24 @@ static inline bool kvm_vcpu_can_access_host_mmio(struct kvm_vcpu *vcpu)
+ 	return READ_ONCE(vcpu->kvm->arch.has_mapped_host_mmio);
+ }
+ 
++static inline bool is_root_usable(struct kvm_mmu_root_info *root, gpa_t pgd,
++				  union kvm_mmu_page_role role)
++{
++	struct kvm_mmu_page *sp;
++
++	if (!VALID_PAGE(root->hpa))
++		return false;
++
++	if (!role.direct && pgd != root->pgd)
++		return false;
++
++	sp = root_to_sp(root->hpa);
++	if (WARN_ON_ONCE(!sp))
++		return false;
++
++	return role.word == sp->role.word;
++}
++
+ static inline bool is_mmio_spte(struct kvm *kvm, u64 spte)
+ {
+ 	return (spte & shadow_mmio_mask) == kvm->arch.shadow_mmio_value &&

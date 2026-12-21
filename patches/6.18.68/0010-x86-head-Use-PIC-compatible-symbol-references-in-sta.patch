@@ -1,0 +1,91 @@
+From cf228b47468b41c2e8e555ee66fb6611b30cb7d0 Mon Sep 17 00:00:00 2001
+From: Ard Biesheuvel <ardb@kernel.org>
+Date: Wed, 16 Jul 2025 11:38:45 +0800
+Subject: [PATCH 010/116] x86/head: Use PIC-compatible symbol references in
+ startup code
+
+Use RIP-relative symbol references to make them compatible with running
+the linker in PIE mode.
+
+Signed-off-by: Ard Biesheuvel <ardb@kernel.org>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+[ananos: v6.18: current_task is a plain percpu symbol (pcpu_hot is gone); relocate_kernel runs from the control page copy, so take saved_context from a relocated pointer in .data..relocate_kernel and drop the %r14 load virtual_mapped no longer needs]
+(cherry picked from commit d7d12200ad87837bea7046be57a3db9bc7bd0644)
+---
+ arch/x86/kernel/head_64.S            | 14 +++++++++-----
+ arch/x86/kernel/relocate_kernel_64.S |  9 ++++++++-
+ 2 files changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/arch/x86/kernel/head_64.S b/arch/x86/kernel/head_64.S
+index 21816b48537c..77f563d50273 100644
+--- a/arch/x86/kernel/head_64.S
++++ b/arch/x86/kernel/head_64.S
+@@ -179,8 +179,9 @@ SYM_INNER_LABEL(secondary_startup_64_no_verify, SYM_L_GLOBAL)
+ 	xorl	%r15d, %r15d
+ 
+ 	/* Derive the runtime physical address of init_top_pgt[] */
+-	movq	phys_base(%rip), %rax
+-	addq	$(init_top_pgt - __START_KERNEL_map), %rax
++	leaq	init_top_pgt(%rip), %rax
++	subq	$__START_KERNEL_map, %rax
++	addq	phys_base(%rip), %rax
+ 
+ 	/*
+ 	 * Retrieve the modifier (SME encryption mask if SME is active) to be
+@@ -311,7 +312,8 @@ SYM_INNER_LABEL(common_startup_64, SYM_L_LOCAL)
+ 
+ .Lsetup_cpu:
+ 	/* Get the per cpu offset for the given CPU# which is in ECX */
+-	movq	__per_cpu_offset(,%rcx,8), %rdx
++	leaq	__per_cpu_offset(%rip), %rdx
++	movq	(%rdx,%rcx,8), %rdx
+ #else
+ 	xorl	%edx, %edx /* zero-extended to clear all of RDX */
+ #endif /* CONFIG_SMP */
+@@ -322,7 +324,8 @@ SYM_INNER_LABEL(common_startup_64, SYM_L_LOCAL)
+ 	 *
+ 	 * RDX contains the per-cpu offset
+ 	 */
+-	movq	current_task(%rdx), %rax
++	leaq	current_task(%rip), %rax
++	movq	(%rax,%rdx), %rax
+ 	movq	TASK_threadsp(%rax), %rsp
+ 
+ 	/*
+@@ -343,7 +346,8 @@ SYM_INNER_LABEL(common_startup_64, SYM_L_LOCAL)
+ 	 */
+ 	subq	$16, %rsp
+ 	movw	$(GDT_SIZE-1), (%rsp)
+-	leaq	gdt_page(%rdx), %rax
++	leaq	gdt_page(%rip), %rax
++	addq	%rdx, %rax
+ 	movq	%rax, 2(%rsp)
+ 	lgdt	(%rsp)
+ 	addq	$16, %rsp
+diff --git a/arch/x86/kernel/relocate_kernel_64.S b/arch/x86/kernel/relocate_kernel_64.S
+index aa76d08b2d4b..92953ef1542a 100644
+--- a/arch/x86/kernel/relocate_kernel_64.S
++++ b/arch/x86/kernel/relocate_kernel_64.S
+@@ -36,6 +36,13 @@ SYM_DATA_LOCAL(saved_cr3, .quad 0)
+ SYM_DATA_LOCAL(saved_cr4, .quad 0)
+ 	/* other data */
+ SYM_DATA(kexec_va_control_page, .quad 0)
++#ifdef CONFIG_KEXEC_JUMP
++	/*
++	 * virtual_mapped() runs from the control page copy, where a RIP-relative
++	 * reference to saved_context would resolve against the copy.
++	 */
++SYM_DATA_LOCAL(saved_context_ptr, .quad saved_context)
++#endif
+ SYM_DATA(kexec_pa_table_page, .quad 0)
+ SYM_DATA(kexec_pa_swap_page, .quad 0)
+ SYM_DATA_LOCAL(pa_backup_pages_map, .quad 0)
+@@ -316,7 +323,7 @@ SYM_CODE_START_LOCAL_NOALIGN(virtual_mapped)
+ 
+ #ifdef CONFIG_KEXEC_JUMP
+ 	/* Saved in save_processor_state. */
+-	movq    $saved_context, %rax
++	movq    saved_context_ptr(%rip), %rax
+ 	lgdt    saved_context_gdt_desc(%rax)
+ #endif
+ 

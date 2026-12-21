@@ -1,0 +1,73 @@
+From e69aba6db9b4f87af28f4c77e45a3b117f583d16 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Wed, 10 Jan 2024 17:58:29 +0800
+Subject: [PATCH 044/116] KVM: x86/emulator: Reinject #GP if instruction
+ emulation failed for PVM
+
+The privilege instruction in PVM guest supervisor mode will trigger a
+instruction triggers a #GP in PVM guest supervisor mode and is not
+implemented in the emulator, the emulator will currently exit to
+userspace, and VMM may not be able to handle it. This can be triggered
+by guest userspace, e.g., a guest userspace process can corrupt the
+XSTATE header in a signal frame and the XRSTOR in the guest kernel will
+trigger a #GP, but XRSTOR is not implemented in the emulator now.
+Therefore, a new emulate type for PVM is added to instruct the emulator
+to reinject the #GP into the guest.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+[ananos: v6.18: bit 9 is EMULTYPE_SKIP_SOFT_INT in 6.18, so EMULTYPE_PVM_GP takes bit 10]
+(cherry picked from commit 47fa85573f001b10906ba2d03b2978e92a3b98d2)
+---
+ arch/x86/include/asm/kvm_host.h | 8 ++++++++
+ arch/x86/kvm/x86.c              | 5 +++--
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index ae382aba1c26..807b861a6156 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -2193,6 +2193,13 @@ u64 vcpu_tsc_khz(struct kvm_vcpu *vcpu);
+  *                          an instruction if it could generate a given software
+  *                          interrupt, which must be encoded via
+  *                          EMULTYPE_SET_SOFT_INT_VECTOR().
++ *
++ * EMULTYPE_PVM_GP - Set when emulating an intercepted #GP for PVM. Privilege
++ *		     instruction in PVM guest supervisor mode will trigger a
++ *		     #GP and be emulated by PVM. But if a non-privilege
++ *		     instruction triggers a #GP in PVM guest supervisor mode
++ *		     and is not implemented in the emulator, the emulator
++ *		     should reinject the #GP into guest.
+  */
+ #define EMULTYPE_NO_DECODE	    (1 << 0)
+ #define EMULTYPE_TRAP_UD	    (1 << 1)
+@@ -2204,6 +2211,7 @@ u64 vcpu_tsc_khz(struct kvm_vcpu *vcpu);
+ #define EMULTYPE_COMPLETE_USER_EXIT (1 << 7)
+ #define EMULTYPE_WRITE_PF_TO_SP	    (1 << 8)
+ #define EMULTYPE_SKIP_SOFT_INT	    (1 << 9)
++#define EMULTYPE_PVM_GP		    (1 << 10)
+ 
+ #define EMULTYPE_SET_SOFT_INT_VECTOR(v)	((u32)((v) & 0xff) << 16)
+ #define EMULTYPE_GET_SOFT_INT_VECTOR(e)	(((e) >> 16) & 0xff)
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index bfb1596369b0..7fda40dc9a5d 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -8779,7 +8779,7 @@ static int handle_emulation_failure(struct kvm_vcpu *vcpu, int emulation_type)
+ 	++vcpu->stat.insn_emulation_fail;
+ 	trace_kvm_emulate_insn_failed(vcpu);
+ 
+-	if (emulation_type & EMULTYPE_VMWARE_GP) {
++	if (emulation_type & (EMULTYPE_VMWARE_GP | EMULTYPE_PVM_GP)) {
+ 		kvm_queue_exception_e(vcpu, GP_VECTOR, 0);
+ 		return 1;
+ 	}
+@@ -8931,7 +8931,8 @@ static bool kvm_vcpu_check_code_breakpoint(struct kvm_vcpu *vcpu,
+ 	 * and without a prefix.
+ 	 */
+ 	if (emulation_type & (EMULTYPE_NO_DECODE | EMULTYPE_SKIP |
+-			      EMULTYPE_TRAP_UD | EMULTYPE_VMWARE_GP | EMULTYPE_PF))
++			      EMULTYPE_TRAP_UD | EMULTYPE_VMWARE_GP |
++			      EMULTYPE_PVM_GP | EMULTYPE_PF))
+ 		return false;
+ 
+ 	if (unlikely(vcpu->guest_debug & KVM_GUESTDBG_USE_HW_BP) &&

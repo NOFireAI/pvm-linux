@@ -1,0 +1,141 @@
+From 46ac16167c30e509e219dc7a20102f279142d2d1 Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Tue, 6 Feb 2024 16:52:42 +0800
+Subject: [PATCH 082/116] KVM: x86/PVM: Handle the left supported MSRs in
+ msrs_to_save_base[]
+
+The MSR_TSC_AUX is allowed to be modified by the guest to support
+RDTSCP/RDPID in the guest. However, the MSR_IA32_FEAT_CTRL is not fully
+supported for the guest at this time; only the FEAT_CTL_LOCKED bit is
+valid for the guest.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit 8843d853868f86a01720b7b1cc083708b97785d5)
+---
+ arch/x86/kvm/pvm/pvm.c | 65 ++++++++++++++++++++++++++++++++++++++++++
+ arch/x86/kvm/pvm/pvm.h |  1 +
+ 2 files changed, 66 insertions(+)
+
+diff --git a/arch/x86/kvm/pvm/pvm.c b/arch/x86/kvm/pvm/pvm.c
+index 83a2eee86b71..4f12495a54e7 100644
+--- a/arch/x86/kvm/pvm/pvm.c
++++ b/arch/x86/kvm/pvm/pvm.c
+@@ -780,6 +780,32 @@ static void pvm_msr_filter_changed(struct kvm_vcpu *vcpu)
+ 	/* Accesses to MSRs are emulated in hypervisor, nothing to do here. */
+ }
+ 
++static inline bool is_pvm_feature_control_msr_valid(struct vcpu_pvm *pvm,
++						    struct msr_data *msr_info)
++{
++	/*
++	 * currently only FEAT_CTL_LOCKED bit is valid, maybe
++	 * vmx, sgx and mce associated bits can be valid when those features
++	 * are supported for guest.
++	 */
++	u64 valid_bits = pvm->msr_ia32_feature_control_valid_bits;
++
++	if (!msr_info->host_initiated &&
++	    (pvm->msr_ia32_feature_control & FEAT_CTL_LOCKED))
++		return false;
++
++	return !(msr_info->data & ~valid_bits);
++}
++
++static void pvm_update_uret_msr(struct vcpu_pvm *pvm, unsigned int slot,
++				u64 data, u64 mask)
++{
++	preempt_disable();
++	if (pvm->loaded_cpu_state)
++		kvm_set_user_return_msr(slot, data, mask);
++	preempt_enable();
++}
++
+ /*
+  * Reads an msr value (of 'msr_index') into 'msr_info'.
+  * Returns 0 on success, non-0 otherwise.
+@@ -825,9 +851,18 @@ static int pvm_get_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	case MSR_IA32_SYSENTER_ESP:
+ 		msr_info->data = pvm->unused_MSR_IA32_SYSENTER_ESP;
+ 		break;
++	case MSR_TSC_AUX:
++		msr_info->data = pvm->msr_tsc_aux;
++		break;
+ 	case MSR_IA32_DEBUGCTLMSR:
+ 		msr_info->data = 0;
+ 		break;
++	case MSR_IA32_FEAT_CTL:
++		msr_info->data = pvm->msr_ia32_feature_control;
++		break;
++	case MSR_IA32_BNDCFGS:
++		msr_info->data = pvm->unused_MSR_IA32_BNDCFGS;
++		break;
+ 	case MSR_PVM_VCPU_STRUCT:
+ 		msr_info->data = pvm->msr_vcpu_struct;
+ 		break;
+@@ -902,9 +937,18 @@ static int pvm_set_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	case MSR_IA32_SYSENTER_ESP:
+ 		pvm->unused_MSR_IA32_SYSENTER_ESP = data;
+ 		break;
++	case MSR_TSC_AUX:
++		pvm->msr_tsc_aux = data;
++		pvm_update_uret_msr(pvm, 1, data, -1ull);
++		break;
+ 	case MSR_IA32_DEBUGCTLMSR:
+ 		/* It is ignored now. */
+ 		break;
++	case MSR_IA32_FEAT_CTL:
++		if (!is_intel || !is_pvm_feature_control_msr_valid(pvm, msr_info))
++			return 1;
++		pvm->msr_ia32_feature_control = data;
++		break;
+ 	case MSR_MISC_FEATURES_ENABLES:
+ 		ret = kvm_set_msr_common(vcpu, msr_info);
+ 		if (!ret)
+@@ -916,6 +960,21 @@ static int pvm_set_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 			return 1;
+ 		ret = kvm_set_msr_common(vcpu, msr_info);
+ 		break;
++	case MSR_IA32_BNDCFGS:
++		if (!kvm_mpx_supported() ||
++		    (!msr_info->host_initiated &&
++		     !guest_cpuid_has(vcpu, X86_FEATURE_MPX)))
++			return 1;
++		if (is_noncanonical_address(data & PAGE_MASK, vcpu) ||
++		    (data & MSR_IA32_BNDCFGS_RSVD))
++			return 1;
++		/*
++		 * As the full MPX feature function has been deprecated in the
++		 * Linux kernel, it is acceptable to ignore supervisor mode MPX
++		 * control for simplicity.
++		 */
++		pvm->unused_MSR_IA32_BNDCFGS = data;
++		break;
+ 	case MSR_PVM_VCPU_STRUCT:
+ 		if (!PAGE_ALIGNED(data))
+ 			return 1;
+@@ -2588,6 +2647,12 @@ static __init void pvm_set_cpu_caps(void)
+ 
+ 	kvm_caps.supported_xss = 0;
+ 
++	/* Don't expose MSR_IA32_TSX_CTRL to guest for simplicity. */
++	kvm_host.arch_capabilities &= ~ARCH_CAP_TSX_CTRL_MSR;
++
++	if (kvm_mpx_supported())
++		kvm_cpu_cap_check_and_set(X86_FEATURE_MPX);
++
+ 	/* PVM supervisor mode runs on hardware ring3, so no xsaves. */
+ 	kvm_cpu_cap_clear(X86_FEATURE_XSAVES);
+ 
+diff --git a/arch/x86/kvm/pvm/pvm.h b/arch/x86/kvm/pvm/pvm.h
+index 1a2033124e79..22b863cb7b69 100644
+--- a/arch/x86/kvm/pvm/pvm.h
++++ b/arch/x86/kvm/pvm/pvm.h
+@@ -129,6 +129,7 @@ struct vcpu_pvm {
+ 	u64 unused_MSR_IA32_SYSENTER_CS;
+ 	u64 unused_MSR_IA32_SYSENTER_EIP;
+ 	u64 unused_MSR_IA32_SYSENTER_ESP;
++	u64 unused_MSR_IA32_BNDCFGS;
+ 	u64 msr_kernel_gs_base;
+ 	u64 msr_tsc_aux;
+ 	/*

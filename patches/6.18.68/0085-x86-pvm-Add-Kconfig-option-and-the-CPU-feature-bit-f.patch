@@ -1,0 +1,66 @@
+From e15f0d0477ed32b3d5e60d67c5ca108e2b60b1a9 Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Mon, 30 Aug 2021 16:11:09 +0800
+Subject: [PATCH 085/116] x86/pvm: Add Kconfig option and the CPU feature bit
+ for PVM guest
+
+Add the configuration option CONFIG_PVM_GUEST to enable the building of
+a PVM guest. Introduce a new CPU feature bit to control the behavior of
+the PVM guest.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+[ananos: v6.18: disabled-features.h is generated from Kconfig.cpufeatures in 6.18; X86_FEATURE_KVM_PVM_GUEST is disabled there unless PVM_GUEST]
+(cherry picked from commit 93ba22a93b123ce5b075f0eb22052b1e81c92418)
+---
+ arch/x86/Kconfig                   | 8 ++++++++
+ arch/x86/Kconfig.cpufeatures       | 4 ++++
+ arch/x86/include/asm/cpufeatures.h | 1 +
+ 3 files changed, 13 insertions(+)
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 64d932b98d20..2daf599645e4 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -861,6 +861,14 @@ config KVM_GUEST
+ 	  underlying device model, the host provides the guest with
+ 	  timing infrastructure such as time of day, and system time
+ 
++config PVM_GUEST
++	bool "PVM Guest support"
++	depends on X86_64 && KVM_GUEST
++	default n
++	help
++	  This option enables the kernel to run as a PVM guest under the PVM
++	  hypervisor.
++
+ config ARCH_CPUIDLE_HALTPOLL
+ 	def_bool n
+ 	prompt "Disable host haltpoll when loading haltpoll driver"
+diff --git a/arch/x86/Kconfig.cpufeatures b/arch/x86/Kconfig.cpufeatures
+index 250c10627ab3..7c2988752e7c 100644
+--- a/arch/x86/Kconfig.cpufeatures
++++ b/arch/x86/Kconfig.cpufeatures
+@@ -176,6 +176,10 @@ config X86_DISABLED_FEATURE_TDX_GUEST
+ 	def_bool y
+ 	depends on !INTEL_TDX_GUEST
+ 
++config X86_DISABLED_FEATURE_KVM_PVM_GUEST
++	def_bool y
++	depends on !PVM_GUEST
++
+ config X86_DISABLED_FEATURE_USER_SHSTK
+ 	def_bool y
+ 	depends on !X86_USER_SHADOW_STACK
+diff --git a/arch/x86/include/asm/cpufeatures.h b/arch/x86/include/asm/cpufeatures.h
+index 7f909b771dbe..707180957500 100644
+--- a/arch/x86/include/asm/cpufeatures.h
++++ b/arch/x86/include/asm/cpufeatures.h
+@@ -228,6 +228,7 @@
+ #define X86_FEATURE_PVUNLOCK		( 8*32+20) /* PV unlock function */
+ #define X86_FEATURE_VCPUPREEMPT		( 8*32+21) /* PV vcpu_is_preempted function */
+ #define X86_FEATURE_TDX_GUEST		( 8*32+22) /* "tdx_guest" Intel Trust Domain Extensions Guest */
++#define X86_FEATURE_KVM_PVM_GUEST	( 8*32+23) /* KVM Pagetable-based Virtual Machine guest */
+ 
+ /* Intel-defined CPU features, CPUID level 0x00000007:0 (EBX), word 9 */
+ #define X86_FEATURE_FSGSBASE		( 9*32+ 0) /* "fsgsbase" RDFSBASE, WRFSBASE, RDGSBASE, WRGSBASE instructions*/

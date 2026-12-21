@@ -1,0 +1,31 @@
+From 4ce721f7006569a6f4a24aa97f434549f4d3fa63 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Thu, 22 Dec 2022 14:43:00 +0800
+Subject: [PATCH 001/116] x86/Kconfig: Introduce new Kconfig for PIE kernel
+ building
+
+Add a new Kconfig to control the behaviour of PIE building, and disable
+it now.
+
+Suggested-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit 59ef6ef70656a39f14a6b2090547f87b24f14ca0)
+---
+ arch/x86/Kconfig | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index d836f5f32a94..bdc34fda0180 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -2079,6 +2079,10 @@ config RELOCATABLE
+ 	  it has been loaded at and the compile time physical address
+ 	  (CONFIG_PHYSICAL_START) is used as the minimum location.
+ 
++config X86_PIE
++	def_bool n
++	depends on X86_64
++
+ config RANDOMIZE_BASE
+ 	bool "Randomize the address of the kernel image (KASLR)"
+ 	depends on RELOCATABLE

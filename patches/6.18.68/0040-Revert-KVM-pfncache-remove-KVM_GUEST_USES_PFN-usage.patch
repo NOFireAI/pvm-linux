@@ -1,0 +1,238 @@
+From 98aaa63444c5325fc1176bb0e67ae413969dd6f5 Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Wed, 30 Jul 2025 17:52:29 +0800
+Subject: [PATCH 040/116] Revert "KVM: pfncache: remove KVM_GUEST_USES_PFN
+ usage"
+
+This reverts commit a4bff3df51472f555ab8dea05a3d2faf4abbf199.
+
+The reason is to get back the usage of 'KVM_GUEST_USES_PFN' for the PFN
+cache. PVM relies on 'KVM_GUEST_USES_PFN' usage of the PFN cache to
+share PVCS pages between the guest and host during direct switching.
+Therefore, we are temporarily reverting it; we will redesign the PVCS
+page sharing implementation later.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+[ananos: v6.18: 6.18 tracks the refcounted page (kvm_follow_pfn), so the error path releases it with kvm_release_page_unused()]
+(cherry picked from commit 30aaf734fed64da488fe6a3fc82cce9cbf6c85fc)
+---
+ arch/x86/kvm/x86.c        |  2 +-
+ arch/x86/kvm/xen.c        | 14 ++++++---
+ include/linux/kvm_host.h  | 11 ++++++-
+ include/linux/kvm_types.h |  8 +++++
+ virt/kvm/pfncache.c       | 64 +++++++++++++++++++++++++++++++++------
+ 5 files changed, 82 insertions(+), 17 deletions(-)
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index d3be5908e0e0..bc90a0018525 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -11995,7 +11995,7 @@ int kvm_arch_vcpu_create(struct kvm_vcpu *vcpu)
+ 	vcpu->arch.regs_avail = ~0;
+ 	vcpu->arch.regs_dirty = ~0;
+ 
+-	kvm_gpc_init(&vcpu->arch.pv_time, vcpu->kvm);
++	kvm_gpc_init(&vcpu->arch.pv_time, vcpu->kvm, vcpu, KVM_HOST_USES_PFN);
+ 
+ 	if (!irqchip_in_kernel(vcpu->kvm) || kvm_vcpu_is_reset_bsp(vcpu))
+ 		kvm_set_mp_state(vcpu, KVM_MP_STATE_RUNNABLE);
+diff --git a/arch/x86/kvm/xen.c b/arch/x86/kvm/xen.c
+index 8c1cdbae6e12..39aef9e5c905 100644
+--- a/arch/x86/kvm/xen.c
++++ b/arch/x86/kvm/xen.c
+@@ -2327,10 +2327,14 @@ void kvm_xen_init_vcpu(struct kvm_vcpu *vcpu)
+ 	hrtimer_setup(&vcpu->arch.xen.timer, xen_timer_callback, CLOCK_MONOTONIC,
+ 		      HRTIMER_MODE_ABS_HARD);
+ 
+-	kvm_gpc_init(&vcpu->arch.xen.runstate_cache, vcpu->kvm);
+-	kvm_gpc_init(&vcpu->arch.xen.runstate2_cache, vcpu->kvm);
+-	kvm_gpc_init(&vcpu->arch.xen.vcpu_info_cache, vcpu->kvm);
+-	kvm_gpc_init(&vcpu->arch.xen.vcpu_time_info_cache, vcpu->kvm);
++	kvm_gpc_init(&vcpu->arch.xen.runstate_cache, vcpu->kvm, NULL,
++		     KVM_HOST_USES_PFN);
++	kvm_gpc_init(&vcpu->arch.xen.runstate2_cache, vcpu->kvm, NULL,
++		     KVM_HOST_USES_PFN);
++	kvm_gpc_init(&vcpu->arch.xen.vcpu_info_cache, vcpu->kvm, NULL,
++		     KVM_HOST_USES_PFN);
++	kvm_gpc_init(&vcpu->arch.xen.vcpu_time_info_cache, vcpu->kvm, NULL,
++		     KVM_HOST_USES_PFN);
+ }
+ 
+ void kvm_xen_destroy_vcpu(struct kvm_vcpu *vcpu)
+@@ -2350,7 +2354,7 @@ void kvm_xen_init_vm(struct kvm *kvm)
+ {
+ 	mutex_init(&kvm->arch.xen.xen_lock);
+ 	idr_init(&kvm->arch.xen.evtchn_ports);
+-	kvm_gpc_init(&kvm->arch.xen.shinfo_cache, kvm);
++	kvm_gpc_init(&kvm->arch.xen.shinfo_cache, kvm, NULL, KVM_HOST_USES_PFN);
+ }
+ 
+ void kvm_xen_destroy_vm(struct kvm *kvm)
+diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
+index 56033126bcde..bc6383d28ab7 100644
+--- a/include/linux/kvm_host.h
++++ b/include/linux/kvm_host.h
+@@ -1425,12 +1425,21 @@ void kvm_vcpu_mark_page_dirty(struct kvm_vcpu *vcpu, gfn_t gfn);
+  *
+  * @gpc:	   struct gfn_to_pfn_cache object.
+  * @kvm:	   pointer to kvm instance.
++ * @vcpu:	   vCPU to be used for marking pages dirty and to be woken on
++ *		   invalidation.
++ * @usage:	   indicates if the resulting host physical PFN is used while
++ *		   the @vcpu is IN_GUEST_MODE (in which case invalidation of 
++ *		   the cache from MMU notifiers---but not for KVM memslot
++ *		   changes!---will also force @vcpu to exit the guest and
++ *		   refresh the cache); and/or if the PFN used directly
++ *		   by KVM (and thus needs a kernel virtual mapping).
+  *
+  * This sets up a gfn_to_pfn_cache by initializing locks and assigning the
+  * immutable attributes.  Note, the cache must be zero-allocated (or zeroed by
+  * the caller before init).
+  */
+-void kvm_gpc_init(struct gfn_to_pfn_cache *gpc, struct kvm *kvm);
++void kvm_gpc_init(struct gfn_to_pfn_cache *gpc, struct kvm *kvm,
++		  struct kvm_vcpu *vcpu, enum pfn_cache_usage usage);
+ 
+ /**
+  * kvm_gpc_activate - prepare a cached kernel mapping and HPA for a given guest
+diff --git a/include/linux/kvm_types.h b/include/linux/kvm_types.h
+index 490464c205b4..fc7b68c11cf2 100644
+--- a/include/linux/kvm_types.h
++++ b/include/linux/kvm_types.h
+@@ -59,6 +59,12 @@ typedef u64            hfn_t;
+ 
+ typedef hfn_t kvm_pfn_t;
+ 
++enum pfn_cache_usage {
++	KVM_GUEST_USES_PFN = BIT(0),
++	KVM_HOST_USES_PFN  = BIT(1),
++	KVM_GUEST_AND_HOST_USE_PFN = KVM_GUEST_USES_PFN | KVM_HOST_USES_PFN,
++};
++
+ struct gfn_to_hva_cache {
+ 	u64 generation;
+ 	gpa_t gpa;
+@@ -73,11 +79,13 @@ struct gfn_to_pfn_cache {
+ 	unsigned long uhva;
+ 	struct kvm_memory_slot *memslot;
+ 	struct kvm *kvm;
++	struct kvm_vcpu *vcpu;
+ 	struct list_head list;
+ 	rwlock_t lock;
+ 	struct mutex refresh_lock;
+ 	void *khva;
+ 	kvm_pfn_t pfn;
++	enum pfn_cache_usage usage;
+ 	bool active;
+ 	bool valid;
+ };
+diff --git a/virt/kvm/pfncache.c b/virt/kvm/pfncache.c
+index 39954ad03a4e..95cf3f12feec 100644
+--- a/virt/kvm/pfncache.c
++++ b/virt/kvm/pfncache.c
+@@ -37,7 +37,9 @@ void gfn_to_pfn_cache_invalidate_all(struct kvm *kvm)
+ void gfn_to_pfn_cache_invalidate_start(struct kvm *kvm, unsigned long start,
+ 				       unsigned long end, bool may_block)
+ {
++	DECLARE_BITMAP(vcpu_bitmap, KVM_MAX_VCPUS);
+ 	struct gfn_to_pfn_cache *gpc;
++	bool evict_vcpus = false;
+ 
+ 	spin_lock(&kvm->gpc_lock);
+ 	list_for_each_entry(gpc, &kvm->gpc_list, list) {
+@@ -58,8 +60,21 @@ void gfn_to_pfn_cache_invalidate_start(struct kvm *kvm, unsigned long start,
+ 
+ 			write_lock_irq(&gpc->lock);
+ 			if (gpc->valid && !is_error_noslot_pfn(gpc->pfn) &&
+-			    gpc->uhva >= start && gpc->uhva < end)
++			    gpc->uhva >= start && gpc->uhva < end) {
+ 				gpc->valid = false;
++
++				/*
++				 * If a guest vCPU could be using the physical address,
++				 * it needs to be forced out of guest mode.
++				 */
++				if (gpc->usage & KVM_GUEST_USES_PFN) {
++					if (!evict_vcpus) {
++						evict_vcpus = true;
++						bitmap_zero(vcpu_bitmap, KVM_MAX_VCPUS);
++					}
++					__set_bit(gpc->vcpu->vcpu_idx, vcpu_bitmap);
++				}
++			}
+ 			write_unlock_irq(&gpc->lock);
+ 			continue;
+ 		}
+@@ -67,6 +82,27 @@ void gfn_to_pfn_cache_invalidate_start(struct kvm *kvm, unsigned long start,
+ 		read_unlock_irq(&gpc->lock);
+ 	}
+ 	spin_unlock(&kvm->gpc_lock);
++
++	if (evict_vcpus) {
++		/*
++		 * KVM needs to ensure the vCPU is fully out of guest context
++		 * before allowing the invalidation to continue.
++		 */
++		unsigned int req = KVM_REQ_OUTSIDE_GUEST_MODE;
++		bool called;
++
++		/*
++		 * If the OOM reaper is active, then all vCPUs should have
++		 * been stopped already, so perform the request without
++		 * KVM_REQUEST_WAIT and be sad if any needed to be IPI'd.
++		 */
++		if (!may_block)
++			req &= ~KVM_REQUEST_WAIT;
++
++		called = kvm_make_vcpus_request_mask(kvm, req, vcpu_bitmap);
++
++		WARN_ON_ONCE(called && !may_block);
++	}
+ }
+ 
+ static bool kvm_gpc_is_valid_len(gpa_t gpa, unsigned long uhva,
+@@ -227,14 +263,16 @@ static kvm_pfn_t hva_to_pfn_retry(struct gfn_to_pfn_cache *gpc)
+ 		 * pfn.  Note, kmap() and memremap() can both sleep, so this
+ 		 * too must be done outside of gpc->lock!
+ 		 */
+-		if (new_pfn == gpc->pfn)
+-			new_khva = old_khva;
+-		else
+-			new_khva = gpc_map(new_pfn);
+-
+-		if (!new_khva) {
+-			kvm_release_page_unused(page);
+-			goto out_error;
++		if (gpc->usage & KVM_HOST_USES_PFN) {
++			if (new_pfn == gpc->pfn)
++				new_khva = old_khva;
++			else
++				new_khva = gpc_map(new_pfn);
++
++			if (!new_khva) {
++				kvm_release_page_unused(page);
++				goto out_error;
++			}
+ 		}
+ 
+ 		write_lock_irq(&gpc->lock);
+@@ -394,12 +432,18 @@ int kvm_gpc_refresh(struct gfn_to_pfn_cache *gpc, unsigned long len)
+ 	return __kvm_gpc_refresh(gpc, gpc->gpa, uhva);
+ }
+ 
+-void kvm_gpc_init(struct gfn_to_pfn_cache *gpc, struct kvm *kvm)
++void kvm_gpc_init(struct gfn_to_pfn_cache *gpc, struct kvm *kvm,
++		  struct kvm_vcpu *vcpu, enum pfn_cache_usage usage)
+ {
++	WARN_ON_ONCE(!usage || (usage & KVM_GUEST_AND_HOST_USE_PFN) != usage);
++	WARN_ON_ONCE((usage & KVM_GUEST_USES_PFN) && !vcpu);
++
+ 	rwlock_init(&gpc->lock);
+ 	mutex_init(&gpc->refresh_lock);
+ 
+ 	gpc->kvm = kvm;
++	gpc->vcpu = vcpu;
++	gpc->usage = usage;
+ 	gpc->pfn = KVM_PFN_ERR_FAULT;
+ 	gpc->gpa = INVALID_GPA;
+ 	gpc->uhva = KVM_HVA_ERR_BAD;

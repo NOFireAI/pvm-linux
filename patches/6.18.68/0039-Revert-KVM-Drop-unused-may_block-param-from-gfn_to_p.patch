@@ -1,0 +1,70 @@
+From cba1b8e8d70c529fdf0aa314efe3d2475c8a265a Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Wed, 30 Jul 2025 17:38:10 +0800
+Subject: [PATCH 039/116] Revert "KVM: Drop unused @may_block param from
+ gfn_to_pfn_cache_invalidate_start()"
+
+This reverts commit eefb85b3f0310c2f4149c50cb9b13094ed1dde25.
+
+The reason is to get back the usage of 'KVM_GUEST_USES_PFN' for the PFN
+cache. PVM relies on 'KVM_GUEST_USES_PFN' usage of the PFN cache to share
+PVCS pages between the guest and host during direct switching.
+Therefore, we are temporarily reverting it; we will redesign the PVCS
+page sharing implementation later.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit c5fdc7ae19225f8c757869cbe7289abcc98d109e)
+---
+ virt/kvm/kvm_main.c | 3 ++-
+ virt/kvm/kvm_mm.h   | 6 ++++--
+ virt/kvm/pfncache.c | 2 +-
+ 3 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index 15f03a5d5e6f..b4498ca9c8d5 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -762,7 +762,8 @@ static int kvm_mmu_notifier_invalidate_range_start(struct mmu_notifier *mn,
+ 	 * mn_active_invalidate_count (see above) instead of
+ 	 * mmu_invalidate_in_progress.
+ 	 */
+-	gfn_to_pfn_cache_invalidate_start(kvm, range->start, range->end);
++	gfn_to_pfn_cache_invalidate_start(kvm, range->start, range->end,
++					  hva_range.may_block);
+ 
+ 	/*
+ 	 * If one or more memslots were found and thus zapped, notify arch code
+diff --git a/virt/kvm/kvm_mm.h b/virt/kvm/kvm_mm.h
+index 23bbf785afd7..7aded90e2268 100644
+--- a/virt/kvm/kvm_mm.h
++++ b/virt/kvm/kvm_mm.h
+@@ -61,12 +61,14 @@ kvm_pfn_t hva_to_pfn(struct kvm_follow_pfn *kfp);
+ #ifdef CONFIG_HAVE_KVM_PFNCACHE
+ void gfn_to_pfn_cache_invalidate_start(struct kvm *kvm,
+ 				       unsigned long start,
+-				       unsigned long end);
++				       unsigned long end,
++				       bool may_block);
+ void gfn_to_pfn_cache_invalidate_all(struct kvm *kvm);
+ #else
+ static inline void gfn_to_pfn_cache_invalidate_start(struct kvm *kvm,
+ 						     unsigned long start,
+-						     unsigned long end)
++						     unsigned long end,
++						     bool may_block)
+ {
+ }
+ static inline void gfn_to_pfn_cache_invalidate_all(struct kvm *kvm) { }
+diff --git a/virt/kvm/pfncache.c b/virt/kvm/pfncache.c
+index 57f53fe6f583..39954ad03a4e 100644
+--- a/virt/kvm/pfncache.c
++++ b/virt/kvm/pfncache.c
+@@ -35,7 +35,7 @@ void gfn_to_pfn_cache_invalidate_all(struct kvm *kvm)
+  * MMU notifier 'invalidate_range_start' hook.
+  */
+ void gfn_to_pfn_cache_invalidate_start(struct kvm *kvm, unsigned long start,
+-				       unsigned long end)
++				       unsigned long end, bool may_block)
+ {
+ 	struct gfn_to_pfn_cache *gpc;
+ 

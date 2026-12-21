@@ -1,0 +1,74 @@
+From 0446baa61e50b47e22937afcf4acf1a669fab2e9 Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Tue, 6 Feb 2024 14:44:57 +0800
+Subject: [PATCH 070/116] KVM: x86/PVM: Handle hypercall for CR3 switching
+
+If the guest uses the same page table for supervisor mode and user mode,
+then the user mode can access the supervisor mode address space.
+Therefore, for safety, the guest needs to provide two different page
+tables for one process, which is similar to KPTI. When switching CR3
+during the process switching, the guest uses the hypercall to provide
+the two page tables for the hypervisor, and then the hypervisor can
+switch CR3 during the mode switch automatically. Additionally, an extra
+flag is introduced to perform TLB flushing at the same time.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit 660dabfef99eb63c4f08602e800dcceea30fb524)
+---
+ arch/x86/kvm/pvm/pvm.c | 35 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/arch/x86/kvm/pvm/pvm.c b/arch/x86/kvm/pvm/pvm.c
+index 35b53eb0f3b3..08ddc6dcd62d 100644
+--- a/arch/x86/kvm/pvm/pvm.c
++++ b/arch/x86/kvm/pvm/pvm.c
+@@ -1295,6 +1295,39 @@ static int handle_hc_irq_halt(struct kvm_vcpu *vcpu)
+ 	return kvm_emulate_halt_noskip(vcpu);
+ }
+ 
++/*
++ * Hypercall: PVM_HC_LOAD_PGTBL
++ *	Load two PGDs into the current CR3.
++ *
++ * Arguments:
++ *	flags:	bit0: flush the TLBs tagged with current PCID.
++ *		bit1: 4 (bit1=0) or 5 (bit1=1 && cpuid_has(LA57)) level paging.
++ *	pgd: to be loaded into CR3.
++ */
++static int handle_hc_load_pagetables(struct kvm_vcpu *vcpu, unsigned long flags,
++				     unsigned long pgd)
++{
++	unsigned long cr4 = vcpu->arch.cr4;
++
++	if (!(flags & PVM_LOAD_PGTBL_FLAGS_LA57))
++		cr4 &= ~X86_CR4_LA57;
++	else if (guest_cpuid_has(vcpu, X86_FEATURE_LA57))
++		cr4 |= X86_CR4_LA57;
++
++	if (cr4 != vcpu->arch.cr4) {
++		vcpu->arch.cr4 = cr4;
++		kvm_mmu_reset_context(vcpu);
++		kvm_make_request(KVM_REQ_TLB_FLUSH_GUEST, vcpu);
++	}
++
++	if (flags & PVM_LOAD_PGTBL_FLAGS_TLB)
++		kvm_set_cr3(vcpu, pgd);
++	else
++		kvm_set_cr3(vcpu, pgd | CR3_NOFLUSH);
++
++	return 1;
++}
++
+ /*
+  * Hypercall: PVM_HC_TLB_FLUSH
+  *	Flush all TLBs.
+@@ -1392,6 +1425,8 @@ static int handle_exit_syscall(struct kvm_vcpu *vcpu)
+ 		return handle_hc_irq_window(vcpu);
+ 	case PVM_HC_IRQ_HALT:
+ 		return handle_hc_irq_halt(vcpu);
++	case PVM_HC_LOAD_PGTBL:
++		return handle_hc_load_pagetables(vcpu, a0, a1);
+ 	case PVM_HC_TLB_FLUSH:
+ 		return handle_hc_flush_tlb_all(vcpu);
+ 	case PVM_HC_TLB_FLUSH_CURRENT:

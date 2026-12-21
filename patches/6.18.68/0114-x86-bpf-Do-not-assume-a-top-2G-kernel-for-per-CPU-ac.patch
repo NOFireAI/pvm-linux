@@ -1,0 +1,132 @@
+From b3ca21056f6c193015c48299416429d7bf1a752d Mon Sep 17 00:00:00 2001
+From: Anastassios Nanos <ananos@nofire.ai>
+Date: Wed, 14 Oct 2026 11:30:03 +0000
+Subject: [PATCH 114/116] x86/bpf: Do not assume a top-2G kernel for per-CPU
+ accesses with PIE
+
+The x86 JIT adds this_cpu_off to per-CPU addresses as
+add <reg>, gs:[&this_cpu_off], and the verifier inlines
+bpf_get_smp_processor_id() with &cpu_number as a 32-bit immediate. Both
+encode a kernel address in a sign-extended 32-bit field, which only holds
+while the kernel sits in the top 2G.
+
+A PIE kernel can be relocated anywhere, and a PVM guest runs below the top
+2G, so any BPF program that touches per-CPU data faults there, eg. a
+kretprobe on inet_csk_accept() on the first accept():
+
+  BUG: unable to handle page fault for address: fffff00020615028
+  RIP: 0010:bpf_prog_54e377c1b1b98de6_emit_sock+0x1d/0x5c4
+  Code: ... <65> 4c 03 0c 25 28 f0 5b 83 ...
+
+With CONFIG_X86_PIE, address this_cpu_off RIP-relative instead: JITed
+images live in the execmem area, within reach of the kernel image, and the
+instruction has the same length in every pass. Load &cpu_number with a
+64-bit immediate.
+
+Signed-off-by: Anastassios Nanos <ananos@nofire.ai>
+---
+ arch/x86/net/bpf_jit_comp.c | 41 +++++++++++++++++++++++++++++--------
+ kernel/bpf/verifier.c       | 17 ++++++++++++++-
+ 2 files changed, 49 insertions(+), 9 deletions(-)
+
+diff --git a/arch/x86/net/bpf_jit_comp.c b/arch/x86/net/bpf_jit_comp.c
+index 37e811b43d23..8cb21ac1b93e 100644
+--- a/arch/x86/net/bpf_jit_comp.c
++++ b/arch/x86/net/bpf_jit_comp.c
+@@ -1564,7 +1564,35 @@ static void emit_shiftx(u8 **pprog, u32 dst_reg, u8 src_reg, bool is64, u8 op)
+ 	*pprog = prog;
+ }
+ 
+-static void emit_priv_frame_ptr(u8 **pprog, void __percpu *priv_frame_ptr)
++/*
++ * add <reg>, gs:[this_cpu_off]
++ *
++ * A PIE kernel is not necessarily in the top 2G, where the sign-extended
++ * disp32 of the absolute form reaches &this_cpu_off. Address it RIP-relative
++ * from @ip, where this instruction lands in the image: JITed code lives in
++ * the execmem area, within reach of the kernel image. The PIE form is 8
++ * bytes in every pass, only the displacement depends on @ip, which is valid
++ * in the passes that have an image.
++ */
++static void emit_add_this_cpu_off(u8 **pprog, u32 reg, u8 *ip)
++{
++	u8 *prog = *pprog;
++
++#ifdef CONFIG_X86_PIE
++	EMIT2(0x65, add_2mod(0x48, 0, reg));
++	EMIT2(0x03, add_2reg(0x05, 0, reg));
++	EMIT((u32)((long)&this_cpu_off - (long)(ip + 8)), 4);
++#else
++	EMIT2(0x65, add_2mod(0x48, 0, reg));
++	EMIT3(0x03, add_2reg(0x04, 0, reg), 0x25);
++	EMIT((u32)(unsigned long)&this_cpu_off, 4);
++#endif
++
++	*pprog = prog;
++}
++
++static void emit_priv_frame_ptr(u8 **pprog, void __percpu *priv_frame_ptr,
++				u8 *ip)
+ {
+ 	u8 *prog = *pprog;
+ 
+@@ -1574,9 +1602,7 @@ static void emit_priv_frame_ptr(u8 **pprog, void __percpu *priv_frame_ptr)
+ 
+ #ifdef CONFIG_SMP
+ 	/* add <r9>, gs:[<off>] */
+-	EMIT2(0x65, 0x4c);
+-	EMIT3(0x03, 0x0c, 0x25);
+-	EMIT((u32)(unsigned long)&this_cpu_off, 4);
++	emit_add_this_cpu_off(&prog, X86_REG_R9, ip + (prog - *pprog));
+ #endif
+ 
+ 	*pprog = prog;
+@@ -1689,7 +1715,7 @@ static int do_jit(struct bpf_prog *bpf_prog, int *addrs, u8 *image, u8 *rw_image
+ 			       arena_vm_start >> 32, (u32) arena_vm_start);
+ 
+ 	if (priv_frame_ptr)
+-		emit_priv_frame_ptr(&prog, priv_frame_ptr);
++		emit_priv_frame_ptr(&prog, priv_frame_ptr, image + (prog - temp));
+ 
+ 	ilen = prog - temp;
+ 	if (rw_image)
+@@ -1773,9 +1799,8 @@ static int do_jit(struct bpf_prog *bpf_prog, int *addrs, u8 *image, u8 *rw_image
+ 				EMIT_mov(dst_reg, src_reg);
+ #ifdef CONFIG_SMP
+ 				/* add <dst>, gs:[<off>] */
+-				EMIT2(0x65, add_2mod(0x48, 0, dst_reg));
+-				EMIT3(0x03, add_2reg(0x04, 0, dst_reg), 0x25);
+-				EMIT((u32)(unsigned long)&this_cpu_off, 4);
++				emit_add_this_cpu_off(&prog, dst_reg,
++						      image + addrs[i - 1] + (prog - temp));
+ #endif
+ 				break;
+ 			}
+diff --git a/kernel/bpf/verifier.c b/kernel/bpf/verifier.c
+index a8ac9ae53545..e05e603a8dbe 100644
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -23511,7 +23511,22 @@ static int do_misc_fixups(struct bpf_verifier_env *env)
+ 			 * changed in some incompatible and hard to support
+ 			 * way, it's fine to back out this inlining logic
+ 			 */
+-#ifdef CONFIG_SMP
++#if defined(CONFIG_SMP) && defined(CONFIG_X86_PIE)
++			/*
++			 * A PIE kernel is not necessarily in the top 2G, so
++			 * &cpu_number needs all 64 bits.
++			 */
++			struct bpf_insn ld_cpu_number[2] = {
++				BPF_LD_IMM64(BPF_REG_0, (unsigned long)&cpu_number),
++			};
++
++			prog->jit_required = true;
++			insn_buf[0] = ld_cpu_number[0];
++			insn_buf[1] = ld_cpu_number[1];
++			insn_buf[2] = BPF_MOV64_PERCPU_REG(BPF_REG_0, BPF_REG_0);
++			insn_buf[3] = BPF_LDX_MEM(BPF_W, BPF_REG_0, BPF_REG_0, 0);
++			cnt = 4;
++#elif defined(CONFIG_SMP)
+ 			prog->jit_required = true;
+ 			insn_buf[0] = BPF_MOV64_IMM(BPF_REG_0, (u32)(unsigned long)&cpu_number);
+ 			insn_buf[1] = BPF_MOV64_PERCPU_REG(BPF_REG_0, BPF_REG_0);

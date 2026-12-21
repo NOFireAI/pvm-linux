@@ -1,0 +1,60 @@
+From 441c8920a2ca717bb98a9cb33f3e513905d476b9 Mon Sep 17 00:00:00 2001
+From: hky1999 <976929993@qq.com>
+Date: Tue, 13 Oct 2026 11:46:13 +0800
+Subject: [PATCH 112/116] KVM: PVM: Gate host PKRU accesses on OSPKE
+
+Booting a PKU-capable host with nopku leaves X86_FEATURE_PKU set, but
+keeps CR4.PKE and X86_FEATURE_OSPKE disabled. PVM's PKU checks therefore
+allow pvm_load_host_xsave_state() to execute RDPKRU with PKE disabled,
+causing a host #UD during an ordinary guest boot.
+
+Use X86_FEATURE_OSPKE for both PKRU switching wrappers, matching the
+host OS enablement required by RDPKRU/WRPKRU and the existing read_pkru()
+and write_pkru() helpers.
+
+Also require host OSPKE for PVM's temporary guest-PKU capability override.
+This applies the guest/host XCR0 alignment workaround only when the host
+has enabled PKU, consistent with common KVM's host OSPKE requirement.
+
+Fixes: 2b898f29b462 ("KVM: x86/PVM: Implement vcpu_run() callbacks")
+Fixes: 56dd71cb48aa ("KVM: PVM: Expose PKU cpu feature to guest")
+Link: https://github.com/virt-pvm/linux/issues/30
+Signed-off-by: hky1999 <hukeyang.hky@antgroup.com>
+Reviewed-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit f157a4af83471636664d26457b048cf63ead7c43)
+---
+ arch/x86/kvm/pvm/pvm.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/arch/x86/kvm/pvm/pvm.c b/arch/x86/kvm/pvm/pvm.c
+index 4b04c6b3eef3..0663aab03ebb 100644
+--- a/arch/x86/kvm/pvm/pvm.c
++++ b/arch/x86/kvm/pvm/pvm.c
+@@ -2570,7 +2570,7 @@ static inline void pvm_load_guest_xsave_state(struct kvm_vcpu *vcpu)
+ {
+ 	kvm_load_guest_xsave_state(vcpu);
+ 
+-	if (cpu_feature_enabled(X86_FEATURE_PKU)) {
++	if (cpu_feature_enabled(X86_FEATURE_OSPKE)) {
+ 		if (vcpu->arch.host_pkru)
+ 			write_pkru(0);
+ 	}
+@@ -2580,7 +2580,7 @@ static inline void pvm_load_host_xsave_state(struct kvm_vcpu *vcpu)
+ {
+ 	kvm_load_host_xsave_state(vcpu);
+ 
+-	if (cpu_feature_enabled(X86_FEATURE_PKU)) {
++	if (cpu_feature_enabled(X86_FEATURE_OSPKE)) {
+ 		if (rdpkru() != vcpu->arch.host_pkru)
+ 			write_pkru(vcpu->arch.host_pkru);
+ 	}
+@@ -2925,7 +2925,7 @@ static __init void pvm_set_cpu_caps(void)
+ 	 * for now, so enable guest PKU to keep guest xcr0 same as host xcr0 as
+ 	 * a temporary fix.
+ 	 */
+-	if (boot_cpu_has(X86_FEATURE_XSAVE) && boot_cpu_has(X86_FEATURE_PKU))
++	if (boot_cpu_has(X86_FEATURE_XSAVE) && boot_cpu_has(X86_FEATURE_OSPKE))
+ 		kvm_cpu_cap_set(X86_FEATURE_PKU);
+ }
+ 

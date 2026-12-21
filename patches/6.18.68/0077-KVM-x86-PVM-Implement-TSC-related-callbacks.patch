@@ -1,0 +1,61 @@
+From 0c5cb4483e80112e14d1b5d05e495cb17c6180d8 Mon Sep 17 00:00:00 2001
+From: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Date: Tue, 6 Feb 2024 16:27:54 +0800
+Subject: [PATCH 077/116] KVM: x86/PVM: Implement TSC related callbacks
+
+Without hardware assistance, TSC offset and TSC multiplier are not
+supported in PVM. Therefore, the guest uses the host TSC directly, which
+means the TSC offset is 0. Although it currently works correctly, a
+proper ABI is needed to describe it.
+
+Signed-off-by: Lai Jiangshan <jiangshan.ljs@antgroup.com>
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit 52e1ab7de51853ccc12b95a733e00a3d925c6948)
+---
+ arch/x86/kvm/pvm/pvm.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/arch/x86/kvm/pvm/pvm.c b/arch/x86/kvm/pvm/pvm.c
+index 0d7c601299b6..0335b82b55c4 100644
+--- a/arch/x86/kvm/pvm/pvm.c
++++ b/arch/x86/kvm/pvm/pvm.c
+@@ -629,6 +629,28 @@ static int pvm_check_intercept(struct kvm_vcpu *vcpu,
+ 	return X86EMUL_CONTINUE;
+ }
+ 
++static u64 pvm_get_l2_tsc_offset(struct kvm_vcpu *vcpu)
++{
++	return 0;
++}
++
++static u64 pvm_get_l2_tsc_multiplier(struct kvm_vcpu *vcpu)
++{
++	return 0;
++}
++
++static void pvm_write_tsc_offset(struct kvm_vcpu *vcpu)
++{
++	// TODO: add proper ABI and make guest use host TSC
++	vcpu->arch.tsc_offset = 0;
++	vcpu->arch.l1_tsc_offset = 0;
++}
++
++static void pvm_write_tsc_multiplier(struct kvm_vcpu *vcpu)
++{
++	// TODO: add proper ABI and make guest use host TSC
++}
++
+ static void pvm_set_msr_linear_address_range(struct vcpu_pvm *pvm,
+ 					     u64 pml4_i_s, u64 pml4_i_e,
+ 					     u64 pml5_i_s, u64 pml5_i_e)
+@@ -2643,6 +2665,10 @@ static struct kvm_x86_ops pvm_x86_ops __initdata = {
+ 	.complete_emulated_msr = kvm_complete_insn_gp,
+ 	.vcpu_deliver_sipi_vector = kvm_vcpu_deliver_sipi_vector,
+ 
++	.get_l2_tsc_offset = pvm_get_l2_tsc_offset,
++	.get_l2_tsc_multiplier = pvm_get_l2_tsc_multiplier,
++	.write_tsc_offset = pvm_write_tsc_offset,
++	.write_tsc_multiplier = pvm_write_tsc_multiplier,
+ 	.check_emulate_instruction = pvm_check_emulate_instruction,
+ 	.disallowed_va = pvm_disallowed_va,
+ 	.vcpu_gpc_refresh = pvm_vcpu_gpc_refresh,

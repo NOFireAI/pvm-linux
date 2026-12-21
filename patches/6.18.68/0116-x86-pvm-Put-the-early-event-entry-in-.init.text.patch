@@ -1,0 +1,32 @@
+From e852a858d7aab8376730e0e511406dd26ba3c8e6 Mon Sep 17 00:00:00 2001
+From: Anastassios Nanos <ananos@nofire.ai>
+Date: Mon, 21 Dec 2026 20:51:35 +0000
+Subject: [PATCH 116/116] x86/pvm: Put the early event entry in .init.text
+
+Since "x86/boot: Get rid of the .head.text section", the x86 linker
+script has no .head.text. pvm_early_kernel_event_entry still goes
+there, so ld places it as an orphan section and warns. With
+CONFIG_WERROR the warning is an error, and vmlinux fails to link.
+
+Put the entry in .init.text, as virt-pvm does in its 6.18 guest branch
+(pvm-guest-6.18-for-kata). Only the boot CPU uses this entry, until
+pvm_setup_event_handling() replaces it with pvm_user_event_entry.
+
+Signed-off-by: Anastassios Nanos <ananos@nofire.ai>
+---
+ arch/x86/entry/entry_64_pvm.S | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/x86/entry/entry_64_pvm.S b/arch/x86/entry/entry_64_pvm.S
+index 7a41dd71f8b4..68912f2f7c2c 100644
+--- a/arch/x86/entry/entry_64_pvm.S
++++ b/arch/x86/entry/entry_64_pvm.S
+@@ -239,7 +239,7 @@ SYM_CODE_START(pvm_kernel_event_entry)
+ .L_pvm_supervisor_iret_irq_enabled_end:
+ SYM_CODE_END(pvm_kernel_event_entry)
+ 
+-.pushsection .head.text, "ax"
++.pushsection .init.text, "ax"
+ SYM_CODE_START_NOALIGN(pvm_early_kernel_event_entry)
+ 	UNWIND_HINT_ENTRY
+ 	ENDBR

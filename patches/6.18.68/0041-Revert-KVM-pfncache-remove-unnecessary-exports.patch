@@ -1,0 +1,60 @@
+From e95fbae64dcca82e563f43ee63cd6ac258a150bf Mon Sep 17 00:00:00 2001
+From: Hou Wenlong <houwenlong.hwl@antgroup.com>
+Date: Wed, 30 Jul 2025 20:02:10 +0800
+Subject: [PATCH 041/116] Revert "KVM: pfncache: remove unnecessary exports"
+
+This reverts commit 41496fffc0e1276e1c41344ef38513d5353da3ca.
+
+The reason is to get back the usage of 'KVM_GUEST_USES_PFN' for the PFN
+cache. PVM relies on 'KVM_GUEST_USES_PFN' usage of the PFN cache to
+share PVCS pages between the guest and host during direct switching.
+Therefore, we are temporarily reverting it; we will redesign the PVCS
+page sharing implementation later.
+
+Signed-off-by: Hou Wenlong <houwenlong.hwl@antgroup.com>
+(cherry picked from commit 47071431fd08c4288d2c7b111b98c7db10c9e2b1)
+---
+ virt/kvm/pfncache.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/virt/kvm/pfncache.c b/virt/kvm/pfncache.c
+index 95cf3f12feec..8c2480f240e6 100644
+--- a/virt/kvm/pfncache.c
++++ b/virt/kvm/pfncache.c
+@@ -143,6 +143,7 @@ bool kvm_gpc_check(struct gfn_to_pfn_cache *gpc, unsigned long len)
+ 
+ 	return true;
+ }
++EXPORT_SYMBOL_GPL(kvm_gpc_check);
+ 
+ static void *gpc_map(kvm_pfn_t pfn)
+ {
+@@ -431,6 +432,7 @@ int kvm_gpc_refresh(struct gfn_to_pfn_cache *gpc, unsigned long len)
+ 
+ 	return __kvm_gpc_refresh(gpc, gpc->gpa, uhva);
+ }
++EXPORT_SYMBOL_GPL(kvm_gpc_refresh);
+ 
+ void kvm_gpc_init(struct gfn_to_pfn_cache *gpc, struct kvm *kvm,
+ 		  struct kvm_vcpu *vcpu, enum pfn_cache_usage usage)
+@@ -449,6 +451,7 @@ void kvm_gpc_init(struct gfn_to_pfn_cache *gpc, struct kvm *kvm,
+ 	gpc->uhva = KVM_HVA_ERR_BAD;
+ 	gpc->active = gpc->valid = false;
+ }
++EXPORT_SYMBOL_GPL(kvm_gpc_init);
+ 
+ static int __kvm_gpc_activate(struct gfn_to_pfn_cache *gpc, gpa_t gpa, unsigned long uhva,
+ 			      unsigned long len)
+@@ -499,6 +502,7 @@ int kvm_gpc_activate_hva(struct gfn_to_pfn_cache *gpc, unsigned long uhva, unsig
+ 
+ 	return __kvm_gpc_activate(gpc, INVALID_GPA, uhva, len);
+ }
++EXPORT_SYMBOL_GPL(kvm_gpc_activate);
+ 
+ void kvm_gpc_deactivate(struct gfn_to_pfn_cache *gpc)
+ {
+@@ -538,3 +542,4 @@ void kvm_gpc_deactivate(struct gfn_to_pfn_cache *gpc)
+ 		gpc_unmap(old_pfn, old_khva);
+ 	}
+ }
++EXPORT_SYMBOL_GPL(kvm_gpc_deactivate);
