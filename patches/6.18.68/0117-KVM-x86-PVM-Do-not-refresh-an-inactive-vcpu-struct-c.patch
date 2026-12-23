@@ -1,0 +1,46 @@
+From 2079ac3f6bc356916fdc1e10bfc5f1daae5a9d51 Mon Sep 17 00:00:00 2001
+From: Anastassios Nanos <ananos@nofire.ai>
+Date: Wed, 23 Dec 2026 09:49:45 +0000
+Subject: [PATCH 117/117] KVM: x86/PVM: Do not refresh an inactive vcpu struct
+ cache
+
+The guest maps its PVM vcpu struct by writing MSR_PVM_VCPU_STRUCT.
+Until then the cache has neither a GPA nor an HVA. A guest that
+faults before the write, eg. a bzImage decompressor booted under PVM,
+makes KVM deliver the exception through pvm_get_vcpu_struct(). That
+refreshes the inactive cache, and __kvm_gpc_refresh() warns:
+
+  WARNING: ... at virt/kvm/pfncache.c:318 __kvm_gpc_refresh+0x529/0x570 [kvm]
+   kvm_gpc_refresh+0x4a/0x90 [kvm]
+   pvm_get_vcpu_struct+0x34/0x70 [kvm_pvm]
+   __do_pvm_event+0x22/0x380 [kvm_pvm]
+   pvm_inject_exception+0x42/0x70 [kvm_pvm]
+
+Return NULL for an inactive cache. Every caller already handles NULL,
+and __do_pvm_event() turns it into a triple fault, which is what the
+guest gets now, without the warning.
+
+Signed-off-by: Anastassios Nanos <ananos@nofire.ai>
+---
+ arch/x86/kvm/pvm/pvm.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/x86/kvm/pvm/pvm.c b/arch/x86/kvm/pvm/pvm.c
+index 1cb821f2fa84..4353344383b3 100644
+--- a/arch/x86/kvm/pvm/pvm.c
++++ b/arch/x86/kvm/pvm/pvm.c
+@@ -1383,6 +1383,14 @@ static struct pvm_vcpu_struct *pvm_get_vcpu_struct(struct vcpu_pvm *pvm)
+ {
+ 	struct gfn_to_pfn_cache *gpc = &pvm->pvcs_gpc;
+ 
++	/*
++	 * The cache is active once the guest writes MSR_PVM_VCPU_STRUCT.
++	 * Before that it has neither a GPA nor an HVA, and kvm_gpc_refresh()
++	 * warns on it.
++	 */
++	if (!gpc->active)
++		return NULL;
++
+ 	read_lock_irq(&gpc->lock);
+ 	while (!kvm_gpc_check(gpc, PAGE_SIZE)) {
+ 		read_unlock_irq(&gpc->lock);
