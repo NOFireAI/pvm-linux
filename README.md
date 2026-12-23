@@ -13,7 +13,7 @@ a few scripts, not a kernel tree.
 
 ## Contents
 
-- `patches/6.18.68/`: 116 patches, `git format-patch` against `v6.18.68`.
+- `patches/6.18.68/`: 117 patches, `git format-patch` against `v6.18.68`.
   - 0001-0112: virt-pvm's `pvm-612` series up to
     [f157a4af83](https://github.com/virt-pvm/linux/commit/f157a4af83471636664d26457b048cf63ead7c43),
     cherry-picked. Patches that needed changes for 6.18 carry an
@@ -24,6 +24,8 @@ a few scripts, not a kernel tree.
   - 0116: moves the guest's early event entry out of `.head.text`, which
     6.18 no longer has. Without it, a guest build with `CONFIG_WERROR`
     fails to link.
+  - 0117: keeps a guest that faults before it registers its PVM vcpu
+    struct from triggering a host warning in `__kvm_gpc_refresh()`.
 - `configs/`: Kconfig fragments for the host and the guest.
 - `scripts/apply.sh`: clones linux-stable at `v6.18.68` and applies the
   series.
@@ -76,6 +78,10 @@ host. Boot the guest with `vdso=0`, and `getcpu` goes through the syscall.
 
 The guest kernel needs `CONFIG_PVM_GUEST`, which builds a PIE kernel
 (`CONFIG_X86_PIE`).
+
+Boot the guest as an ELF `vmlinux`. A bzImage starts in its decompressor,
+which is not PVM-aware. It faults before the guest registers its PVM vcpu
+struct, and the guest resets.
 
 We boot guests with [cloud-hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor)
 v37, which needs no changes for PVM.

@@ -10,7 +10,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 KVER=6.18.68
 LINUX_REPO=${LINUX_REPO:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}
 # The tree object after the whole series, so a bad apply cannot go unnoticed.
-EXPECTED_TREE=76e165bab68e265a2b6e036132fc48503bf29f7b
+EXPECTED_TREE=87c39e45e90d44747b351d4d4532c3902ceb34c5
 DIR=${1:-linux}
 
 if [ -e "$DIR" ]; then
